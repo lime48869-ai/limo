@@ -1,0 +1,35 @@
+# ============================================================================
+# explore_lite.yaml   limo_home_guard v10.5  explore_lite 备选探索栈参数
+# 加载到 explore_lite 的 explore 节点私有命名空间（name=explore）。
+# explore_lite 即 hrnr/m-explore 的 catkin 包 explore_lite v2.1.4（BSD-3，
+# apt: ros-melodic-explore-lite=2.1.4-1）。它自带成熟的"无进展超时黑名单 +
+# move_base ABORTED 黑名单"：对同一前沿走 progress_timeout 秒仍无进展会自动
+# 拉黑并改选其它前沿，move_base 返回 ABORTED(不可达)也会跳过——这正是破除
+# "同一卡点反复前进急停→后退→又前进"的机制，无需自研重试。
+# 订阅 move_base 全局代价地图，在地图增长时挑最近前沿、通过 move_base
+# action 发目标；本包 move_base 已用建图专用贴边 TEB + cmd_vel_safety_gate 限速 0.2。
+# 安装：bash scripts/install_open_stack.sh（apt 优先，缺失则链接 third_party 源码）
+# 启用：EXPLORER=lite ./scripts/start_home_guard.sh bridge
+# 说明：explore_lite 探索完成后会进入空闲（不发 /exploration_status COMPLETE），
+#       请在 APP 点“结束/保存建图”，由控制桥统一 map_saver 存图。
+# ============================================================================
+
+# 坐标系与代价地图话题（move_base 全局代价地图，建图期 static_map=false）
+robot_base_frame: base_link
+costmap_topic: move_base/global_costmap/costmap
+costmap_updates_topic: move_base/global_costmap/costmap_updates
+
+# 前沿话题与可视化（Nano 关可视化省 CPU）
+frontier_topic: explore/frontiers
+visualize: false
+
+# 规划频率(Hz)：多久重新挑一次前沿；Nano 上取 0.3 与自研栈节奏一致
+planner_frequency: 0.3
+
+# 一个前沿目标走多久没进展就放弃换下一个（秒）。
+# v10.5: 30.0 -> 20.0，更快拉黑无进展前沿（配合自带黑名单换点，少在卡点空耗）。
+progress_timeout: 20.0
+
+# 终止条件：到前沿规划耗时上限、整体无进展多久后认为探索完成（秒）
+terminate_plan_time: 30.0
+terminate_no_progress: 60.0

@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- 历史语义探索独立演示；不得与 00_bridge 同时运行，不自启动旧 app_bridge。 -->
+  <arg name="use_cartographer" default="true" />
+  <include file="$(find limo_bringup)/launch/limo_start.launch">
+    <arg name="pub_odom_tf" value="false" />
+  </include>
+  <node pkg="limo_home_guard" type="cmd_vel_safety_gate.py" name="cmd_vel_safety_gate" output="screen" required="true">
+    <param name="require_entry_policy" value="true" />
+    <param name="max_linear" value="0.2" />
+    <param name="manual_back" value="0.15" />
+    <param name="auto_back" value="0.0" />
+    <param name="emergency_back" value="0.0" />
+    <param name="require_safety_health" value="true" />
+    <param name="ttl" value="0.3" />
+    <param name="output_topic" value="/cmd_vel" />
+  </node>
+  <node pkg="limo_home_guard" type="laser_safety_stop.py" name="laser_safety_stop" output="screen" required="true">
+    <param name="normal_stop_dist" value="0.20" />
+    <param name="narrow_stop_dist" value="0.12" />
+    <param name="spin_stop_dist" value="0.12" />
+    <param name="scan_timeout" value="0.6" />
+    <param name="escape_back" value="false" />
+    <param name="stamp_max_age" value="0.6" />
+  </node>
+  <group if="$(arg use_cartographer)">
+    <include file="$(find limo_bringup)/launch/limo_cartographer.launch" />
+  </group>
+  <group unless="$(arg use_cartographer)">
+    <include file="$(find limo_bringup)/launch/limo_gmapping.launch" />
+  </group>
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <remap from="cmd_vel" to="/cmd_vel_explore" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/dwa_local_planner_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+  </node>
+  <include file="$(find realsense2_camera)/launch/rs_camera.launch">
+    <arg name="align_depth" value="true" />
+    <arg name="depth_width" value="640" />
+    <arg name="depth_height" value="480" />
+    <arg name="color_width" value="640" />
+    <arg name="color_height" value="480" />
+  </include>
+  <node pkg="limo_home_guard" type="yolo_detector.py" name="yolo_detector" output="screen">
+    <param name="model_path" value="$(find limo_home_guard)/models/coco/yolov8n.pt" />
+    <param name="confidence_threshold" value="0.4" />
+    <param name="detect_rate" value="2.0" />
+    <param name="publish_semantic_objects" value="true" />
+  </node>
+  <node pkg="limo_home_guard" type="semantic_labeler.py" name="semantic_labeler" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/semantic_weights.yaml" command="load" />
+  </node>
+  <node pkg="limo_home_guard" type="semantic_frontier_explorer.py" name="semantic_explorer" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/semantic_weights.yaml" command="load" />
+    <param name="robot_base_frame" value="base_link" />
+    <param name="map_frame" value="map" />
+    <param name="frontier_size" value="0.3" />
+    <param name="min_frontier_size" value="0.3" />
+    <param name="goal_tolerance" value="0.3" />
+    <param name="progress_timeout" value="30.0" />
+  </node>
+  <!-- 历史 RViz 配置未随包提供，不引用不存在的文件。 -->
+  <node name="rviz" pkg="rviz" type="rviz" required="false" />
+</launch>

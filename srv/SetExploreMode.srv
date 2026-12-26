@@ -1,0 +1,8 @@
+# 设置探索模式服务
+uint8 mode
+uint8 MODE_STOP=0
+uint8 MODE_NEAREST_FRONTIER=1       # 基线：最近前沿
+uint8 MODE_SEMANTIC_WEIGHTED=2      # 创新点1：语义加权前沿
+---
+bool success
+string message

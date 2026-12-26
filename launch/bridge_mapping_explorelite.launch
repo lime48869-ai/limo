@@ -1,0 +1,92 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    ============================================================
+    bridge_mapping_explorelite.launch  v10.2 #41  备选探索栈
+    Cartographer 建图 + move_base(贴边 TEB) + 第三方成熟前沿探索 explore_lite。
+    与默认 bridge_mapping.launch 的唯一区别：前沿探索器由自研 frontier_explorer_v10
+    换成 ros-melodic-explore-lite 的 explore 节点，用于实车 A/B 对比。
+    启用方式：EXPLORER=lite ./scripts/start_home_guard.sh bridge
+    安装依赖：bash scripts/install_explore_lite.sh
+    ============================================================
+    【物理自包含】同样不含底盘/雷达/静态TF/detection_server/amcl/rviz（常驻桥已提供）。
+    【TF 链】map->odom 由 cartographer_node 发布；odom->base_link 由自带 robot_pose_ekf 发布。
+    【安全】move_base 速度指令 remap 到 /cmd_vel_raw，经 cmd_vel_safety_gate 硬裁
+            （线速≤0.2、禁后退）后才到 /cmd_vel；建图贴边 TEB 可穿 0.40~0.68m 窄门。
+    【语义建图】explore_lite 不做启动环视、也不发 /mapping_origin，故 semantic_mapper
+            以 require_origin=false 运行：S 系原点即 cartographer 建图启动点(map 原点)，
+            导航期 _load_nav_origin 回退为 (0,0,0)，坐标闭环仍一致。
+    【存图】explore_lite 探索完成进入空闲，不发 COMPLETE；请在 APP 点“结束/保存建图”，
+            由 tcp_control_server 统一 map_saver 保存 maps/home_map。
+    ============================================================
+  -->
+
+  <!-- 1. robot_pose_ekf：odom->base_link（与 bridge_mapping.launch 完全一致） -->
+  <node pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf" output="screen">
+    <param name="output_frame" value="odom" />
+    <param name="base_footprint_frame" value="base_link" />
+    <param name="freq" value="50.0" />
+    <param name="sensor_timeout" value="1.0" />
+    <param name="odom_used" value="true" />
+    <param name="imu_used" value="true" />
+    <param name="vo_used" value="false" />
+    <param name="debug" value="false" />
+    <param name="self_diagnostic" value="false" />
+  </node>
+
+  <!-- 2. Cartographer 前端+后端（与默认栈相同，加载 config/cartographer_2d.lua） -->
+  <node name="cartographer_node" pkg="cartographer_ros" type="cartographer_node"
+        output="screen" required="true"
+        args="-configuration_directory $(find limo_home_guard)/config -configuration_basename cartographer_2d.lua">
+    <param name="use_sim_time" value="false" />
+    <remap from="scan" to="/scan" />
+  </node>
+
+  <!-- 3. 占据栅格地图服务（0.05m） -->
+  <node name="cartographer_occupancy_grid_node" pkg="cartographer_ros"
+        type="cartographer_occupancy_grid_node" output="screen" required="true"
+        args="-resolution 0.05 -publish_period_sec 1.0" />
+
+  <!-- 4. move_base：与默认建图栈相同的探索代价地图 + 贴边 TEB（#39），速度过安全闸 -->
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <remap from="cmd_vel" to="/cmd_vel_explore" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/teb_local_planner_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+    <!-- explore_lite 通过 move_base action 发前沿目标；建图期允许规划进未知区域 -->
+    <param name="base_global_planner" value="navfn/NavfnROS" />
+    <param name="NavfnROS/allow_unknown" value="true" />
+    <param name="clearing_rotation_allowed" value="false" />
+  </node>
+
+  <!-- 5. explore_lite 成熟前沿探索器（替代自研 frontier_explorer_v10），仅备选对比用 -->
+  <node pkg="explore_lite" type="explore" name="explore" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/explore_lite.yaml" command="load" />
+  </node>
+
+  <!-- 6. 语义建图：与默认栈相同，仅 require_origin=false（explore_lite 不发 /mapping_origin） -->
+  <node pkg="limo_home_guard" type="semantic_mapper.py" name="semantic_mapper" output="screen">
+    <param name="slam_type" value="cartographer" />
+    <param name="max_capture_age_sec" value="1.5" />
+    <param name="max_scan_age_sec" value="0.6" />
+    <param name="camera_hfov" value="70.0" />
+    <param name="min_confidence" value="0.5" />
+    <param name="min_persist_obs" value="2" />
+    <param name="merge_dist" value="0.8" />
+    <!-- 单次高置信可保留 candidate，不能绕过多次验证成为 verified。 -->
+    <param name="single_obs_static_conf" value="0.55" />
+    <param name="merge_loc_margin" value="0.25" />
+    <param name="consolidate_enabled" value="true" />
+    <param name="consolidate_dist" value="2.5" />
+    <param name="consolidate_use_object_size" value="true" />
+    <param name="fresh_start" value="true" />
+    <!-- 备选栈：以 cartographer 建图启动点(map 原点)为 S 系原点，不依赖 /mapping_origin -->
+    <param name="require_origin" value="false" />
+    <param name="origin_offset_enabled" value="true" />
+    <param name="save_path" value="$(find limo_home_guard)/maps/semantic_map.json" />
+  </node>
+
+</launch>

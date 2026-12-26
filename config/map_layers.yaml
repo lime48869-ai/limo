@@ -1,0 +1,95 @@
+# ============================================================
+# 多层地图配置（创新点2：静态/半静态/动态三层地图）
+# ============================================================
+
+# 地图分辨率（米/栅格），与SLAM地图一致
+resolution: 0.05
+
+# 三层地图参数
+layers:
+  static:
+    # 静态层：墙、门、固定家电
+    # 持久性分数超过此阈值的物体升入静态层
+    persistence_threshold: 0.9
+    # 静态层物体用于 amcl 定位
+    used_for_localization: true
+    # 静态层更新周期（秒），基本不更新
+    update_interval: 3600.0
+    decay_rate: 0.0001   # 持久性衰减率（几乎不衰减）
+
+  semi_static:
+    # 半静态层：椅子、垃圾桶、可移动家具
+    persistence_threshold: 0.5
+    used_for_localization: false
+    # 半静态层用于全局路径规划
+    used_for_global_planner: true
+    update_interval: 5.0
+    decay_rate: 0.01
+    # 物体移动检测：位置变化超过此距离（米）判定为移动
+    move_threshold: 0.3
+    # 物体消失检测：连续多少帧未观测到标记为"可能移除"
+    missing_frames_threshold: 30
+
+  dynamic:
+    # 动态层：人、宠物、临时物品
+    persistence_threshold: 0.0
+    used_for_localization: false
+    # 动态层仅用于局部避障（DWA/TEB）
+    used_for_local_planner: true
+    update_interval: 0.2
+    decay_rate: 0.1
+    # 动态障碍物膨胀半径（米）
+    inflation_radius: 0.3
+
+# 持久性分数更新规则
+persistence:
+  # 每帧观测到障碍物，持久性增加
+  increase_per_observation: 0.05
+  # 每帧未观测到，持久性衰减（乘以decay_rate后再减）
+  decrease_per_miss: 0.02
+  # 持久性分数范围
+  min_score: 0.0
+  max_score: 1.0
+  # 初始持久性（新检测到的物体）
+  initial_score: 0.3
+
+# 地图更新触发导航重规划的条件
+replanning_trigger:
+  # 半静态层新增障碍物时触发
+  enable_on_new_obstacle: true
+  # 半静态层移除障碍物时触发
+  enable_on_removed_obstacle: true
+  # 障碍物移动距离超过此值时触发（米）
+  move_distance_threshold: 0.3
+  # 两次重规划最小间隔（秒），防止频繁重规划
+  min_replan_interval: 2.0
+
+# 已知可移动物体类别（这些物体默认归入半静态层）
+movable_classes:
+  - chair
+  - table
+  - dining_table
+  - desk
+  - trash_bin
+  - suitcase
+  - box
+  - bucket
+  - floor_lamp
+  - fan
+
+# 已知静态物体类别（这些物体默认归入静态层）
+static_classes:
+  - wall
+  - door
+  - refrigerator
+  - stove
+  - oven
+  - washing_machine
+  - water_heater
+  - bathtub
+  - toilet
+  - sink
+  - cabinet
+  - tv_stand
+  - wardrobe
+  - bed_frame

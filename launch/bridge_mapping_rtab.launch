@@ -1,0 +1,198 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    ============================================================
+    bridge_mapping_rtab.launch  v10.4  桥接专用·RTAB-Map 真语义建图
+    由常驻 00_bridge.launch 的 8889 控制桥在 APP 点“开始建图”时以独立子进程拉起。
+    ============================================================
+    v10.4 架构升级（相对 v10.3 Cartographer）：
+      · SLAM 后端换成 RTAB-Map（rtabmap_ros）：2D 激光建 2D 栅格（Grid/Sensor=false），
+        单目图像提供视觉特征做回环（RGBD/NeighborLinkRefining + ProximityBySpace + ICP），
+        自带 rtabmap.db（含节点图/标签，是真正的分层语义地图底座），发 map->odom TF 与 /map；
+      · 建图 move_base 默认加载【安全配置】（min_obstacle_dist=0.20/inflation=0.30），
+        不再全程贴边；前向激光急停（常驻 laser_safety_stop，normal 0.30m）独立兜底；
+      · motion_mode_manager：frontier 判定 0.40~0.68m 窄门时把 TEB/costmap 临时切贴边
+        蠕行（0.06m/s），穿门后恢复安全配置；切换不可用则窄门诚实跳过，不硬闯。
+    【物理自包含，绝不重复常驻节点】不起：底盘/雷达/静态TF、detection_server、
+      laser_safety_stop、amcl、rviz。
+    【TF 链】map->odom 由 rtabmap 发布；odom->base_link 由本文件 robot_pose_ekf 发布。
+    【输入】/scan、/odom（常驻底盘）、/camera/image_raw + /camera/camera_info
+            （detection_server 额外发布，供视觉回环）。
+    节点：robot_pose_ekf + rtabmap + move_base(安全TEB) + frontier_explorer_v10
+          + semantic_mapper(v10.4) + motion_mode_manager + explore_monitor。
+    ============================================================
+  -->
+
+  <!-- 1. robot_pose_ekf：发布 odom->base_link TF（建图子进程独立，必须自带） -->
+  <node pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf" output="screen">
+    <param name="output_frame" value="odom" />
+    <param name="base_footprint_frame" value="base_link" />
+    <param name="freq" value="50.0" />
+    <param name="sensor_timeout" value="1.0" />
+    <param name="odom_used" value="true" />
+    <param name="imu_used" value="true" />
+    <param name="vo_used" value="false" />
+    <param name="debug" value="false" />
+    <param name="self_diagnostic" value="false" />
+  </node>
+
+  <!-- 2. RTAB-Map：2D激光 + 单目视觉回环，发 map->odom / rtabmap.db / grid_map -->
+  <node pkg="rtabmap_ros" type="rtabmap" name="rtabmap" output="screen"
+        required="true" args="--delete_db_on_start">
+    <!-- 输入开关：只用 2D 激光，不用深度/RGBD/双目 -->
+    <param name="subscribe_scan" value="true" />
+    <param name="subscribe_depth" value="false" />
+    <param name="subscribe_rgbd" value="false" />
+    <param name="subscribe_stereo" value="false" />
+    <param name="subscribe_odom_info" value="false" />
+    <param name="subscribe_user_data" value="false" />
+
+    <!-- 坐标系 -->
+    <param name="frame_id" value="base_link" />
+    <param name="odom_frame_id" value="odom" />
+    <param name="map_frame_id" value="map" />
+
+    <!-- 输入话题：rtabmap 用固定订阅名，必须 remap 到实际话题（topic 参数方式不生效） -->
+    <remap from="odom" to="/odom" />
+    <remap from="scan" to="/scan" />
+    <remap from="rgb/image" to="/camera/image_raw" />
+    <remap from="rgb/camera_info" to="/camera/camera_info" />
+
+    <!-- 同步：激光与摄像头帧率/时间戳不同，近似同步 -->
+    <param name="approx_sync" value="true" />
+    <param name="queue_size" value="15" />
+    <param name="qos" value="0" />
+
+    <!-- 数据库（真语义地图：节点图 + 物体标签） -->
+    <param name="database_path"
+           value="$(find limo_home_guard)/maps/rtabmap.db" />
+
+    <!-- == 节点更新阈值：移动 0.15m 或转 0.15rad 才新增节点 == -->
+    <param name="RGBD/LinearUpdate" value="0.15" />
+    <param name="RGBD/AngularUpdate" value="0.15" />
+    <!-- 邻接链接里程计 refine + 空间邻近检测（建图回环/重复区域） -->
+    <param name="RGBD/NeighborLinkRefining" value="true" />
+    <param name="RGBD/ProximityBySpace" value="true" />
+    <param name="RGBD/ProximityOdomGuess" value="true" />
+    <param name="RGBD/OptimizeFromGraphEnd" value="false" />
+    <param name="RGBD/CreateOccupancyGrid" value="true" />
+
+    <!-- == 2D 激光栅格（不来自深度）== -->
+    <param name="Grid/Sensor" value="false" />
+    <param name="Grid/CellSize" value="0.05" />
+    <param name="Grid/RangeMin" value="0.10" />
+    <param name="Grid/RangeMax" value="8.0" />
+    <param name="Grid/NormalsSegmentation" value="false" />
+    <param name="Grid/MaxObstacleHeight" value="0.5" />
+    <param name="Grid/2D" value="true" />
+
+    <!-- == 平面运动 3DoF + ICP 配准（2D激光）== -->
+    <param name="Reg/Force3DoF" value="true" />
+    <param name="Reg/Strategy" value="1" />
+    <param name="Icp/VoxelSize" value="0.05" />
+    <param name="Icp/MaxCorrespondenceDistance" value="0.15" />
+    <param name="Icp/PointToPlane" value="false" />
+    <param name="Icp/Iterations" value="10" />
+    <param name="Icp/CorrespondenceRatio" value="0.3" />
+
+    <!-- == 视觉回环：单目特征内点（Nano 用 ORB 较省）== -->
+    <param name="Vis/MinInliers" value="15" />
+    <param name="Vis/FeatureType" value="6" />
+    <param name="Vis/MaxFeatures" value="600" />
+
+    <!-- == 建图内存模式（增量记忆）== -->
+    <param name="Mem/IncrementalMemory" value="true" />
+    <param name="Mem/SaveWMState" value="false" />
+
+    <!-- 栅格话题统一为 /map（frontier 与 explore_monitor/map_saver 都订阅它） -->
+    <remap from="grid_map" to="/map" />
+  </node>
+
+  <!-- 3. move_base：默认【安全】TEB + NavfnROS(allow_unknown)，速度发 explore 通道 -->
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <remap from="cmd_vel" to="/cmd_vel_explore" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore_safe.yaml"
+              command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore_safe.yaml"
+              command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <!-- v10.4：默认安全 TEB；窄门由 motion_mode_manager 动态切贴边蠕行 -->
+    <rosparam file="$(find limo_home_guard)/config/teb_local_planner_explore_safe.yaml"
+              command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+  </node>
+
+  <!-- 4. 自研前沿探索器 v10.4：选前沿、发布 /motion_mode（窄门蠕行） -->
+  <node pkg="limo_home_guard" type="frontier_explorer_v10.py" name="frontier_explorer" output="screen">
+    <param name="init_scan" value="true" />
+    <param name="max_linear" value="0.2" />
+    <param name="max_angular" value="0.4" />
+    <param name="goal_tolerance" value="0.3" />
+    <param name="map_update_interval" value="2.0" />
+    <param name="visited_radius" value="0.8" />
+    <param name="frontier_min_size" value="5" />
+    <param name="reachability_check" value="true" />
+    <param name="cooldown_base" value="45.0" />
+    <param name="cooldown_max" value="300.0" />
+    <param name="cooldown_radius" value="1.2" />
+    <param name="w_info_gain" value="1.0" />
+    <param name="w_path_cost" value="0.8" />
+    <param name="w_novelty" value="1.5" />
+    <param name="goal_timeout_max" value="120.0" />
+    <param name="complete_no_frontier_time" value="60.0" />
+    <param name="min_explore_time" value="90.0" />
+    <param name="max_explore_time" value="1200.0" />
+    <param name="goal_inset" value="0.45" />
+    <param name="min_explore_distance" value="2.0" />
+    <param name="breakout_max_attempts" value="4" />
+    <param name="breakout_min_dist" value="0.5" />
+    <param name="breakout_max_dist" value="1.3" />
+    <param name="breakout_goal_timeout" value="30.0" />
+    <param name="init_scan_speed" value="0.35" />
+    <param name="no_tf_timeout" value="60.0" />
+    <param name="seed_search_radius_m" value="0.4" />
+    <param name="cmd_vel_topic" value="/cmd_vel_explore" />
+    <param name="escape_back" value="false" />
+    <param name="map_frame" value="map" />
+    <param name="base_frame" value="base_link" />
+    <!-- v10.4：窄门蠕行模式话题（frontier 在 narrow 目标前后发布） -->
+    <param name="motion_mode_topic" value="/motion_mode" />
+    <param name="narrow_settle_time" value="2.0" />
+  </node>
+
+  <!-- 5. 模式管理：/motion_mode -> TEB/costmap dynamic_reconfigure（失败则窄门诚实跳过） -->
+  <node pkg="limo_home_guard" type="motion_mode_manager.py" name="motion_mode_manager" output="screen">
+    <param name="enable_dynamic_reconfigure" value="true" />
+  </node>
+
+  <!-- 6. 语义建图 v10.4：3D 物体层 + 严格去幻影（次数/离散度/时间跨度多重门限） -->
+  <node pkg="limo_home_guard" type="semantic_mapper.py" name="semantic_mapper" output="screen">
+    <param name="slam_type" value="rtabmap" />
+    <param name="max_capture_age_sec" value="1.5" />
+    <param name="max_scan_age_sec" value="0.6" />
+    <param name="camera_hfov" value="70.0" />
+    <param name="min_confidence" value="0.5" />
+    <!-- v10.4：大件要求更多次观测、且离散度达标，根治幻影冰箱 -->
+    <param name="min_persist_obs" value="4" />
+    <param name="max_position_std" value="0.20" />
+    <param name="min_obs_span_sec" value="3.0" />
+    <param name="merge_dist" value="0.8" />
+    <!-- 单次高置信可保留 candidate，不能绕过多次验证成为 verified。 -->
+    <param name="single_obs_static_conf" value="0.75" />
+    <param name="merge_loc_margin" value="0.25" />
+    <param name="consolidate_enabled" value="true" />
+    <param name="consolidate_dist" value="2.5" />
+    <param name="consolidate_use_object_size" value="true" />
+    <param name="fresh_start" value="true" />
+    <param name="origin_offset_enabled" value="true" />
+    <param name="save_path" value="$(find limo_home_guard)/maps/semantic_map.json" />
+  </node>
+
+  <!-- 7. 探索监控：COMPLETE/finish 时 map_saver 订阅 /map 存 home_map -->
+  <node pkg="limo_home_guard" type="explore_monitor.py" name="explore_monitor" output="screen">
+    <param name="save_path" value="$(find limo_home_guard)/maps/home_map" />
+    <param name="save_timeout" value="30.0" />
+  </node>
+
+</launch>

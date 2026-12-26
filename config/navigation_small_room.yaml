@@ -1,0 +1,26 @@
+# v10.8.2: conservative speed for indoor narrow passages; original polygon unchanged.
+TebLocalPlannerROS:
+  max_vel_x: 0.04
+  max_vel_theta: 0.35
+  min_obstacle_dist: 0.025
+  inflation_dist: 0.16
+  dynamic_obstacle_inflation_dist: 0.16
+  acc_lim_x: 0.35
+  acc_lim_theta: 0.8
+  max_global_plan_lookahead_dist: 1.5
+  feasibility_check_no_poses: 5
+  penalty_epsilon: 0.005
+  # Use native costmap point obstacles to avoid an optional converter dependency.
+  costmap_converter_plugin: ""
+global_costmap:
+  inflation_radius: 0.16
+  cost_scaling_factor: 5.0
+  inflation_layer:
+    inflation_radius: 0.16
+    cost_scaling_factor: 5.0
+local_costmap:
+  inflation_radius: 0.16
+  cost_scaling_factor: 5.0
+  inflation_layer:
+    inflation_radius: 0.16
+    cost_scaling_factor: 5.0

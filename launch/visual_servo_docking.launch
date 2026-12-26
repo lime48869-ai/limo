@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    visual_servo_docking.launch  独立视觉伺服对接（手动第一步实车演示）
+    ============================================================================
+    用途：把车直接放到目标（如冰箱）正前方，不依赖 move_base / 地图 / amcl，
+          仅靠"单目方位 + 激光距离"的纯局部闭环把车开到 ~0.3m 停靠。
+
+    本 launch 只起 visual_servo_docking 一个节点，【不重复启动】底盘/雷达/检测：
+      · /scan（激光）与底盘 /cmd_vel 链路应由常驻的 00_bridge 提供；
+        若尚未常驻，请先在另一终端运行：
+            roslaunch limo_home_guard 00_bridge.launch
+        （00_bridge 常驻底盘、雷达、detection_server 与 cmd_vel_safety_gate）。
+      · /yolo_detections 由 detection_server（00_bridge 常驻）发布，需其模型集
+        含目标类（refrigerator 等 COCO 类）。
+      · /cmd_vel_nav 会进入 cmd_vel_safety_gate（00_bridge 常驻）的 nav 通道，
+        受前向急停与限速约束。
+
+    启动后，通过命令话题触发对接（latched，任选其一）：
+      rostopic pub -1 /visual_servo/command std_msgs/String \
+        "data: '{\"cmd\":\"start\",\"target_classes\":[\"refrigerator\",\"fridge\"],\"stop_distance\":0.3}'"
+      rostopic pub -1 /visual_servo/command std_msgs/String \
+        "data: '{\"cmd\":\"cancel\"}'"
+    状态监听：
+      rostopic echo /visual_servo/status
+  -->
+
+  <!-- 目标类（YOLO label，小写）；可被 start 命令覆盖 -->
+  <arg name="target_classes" default="['refrigerator','fridge']" />
+  <!-- 期望停靠距离(m) -->
+  <arg name="stop_distance" default="0.3" />
+
+  <node pkg="limo_home_guard" type="visual_servo_docking.py"
+        name="visual_servo_docking" output="screen">
+    <rosparam param="target_classes" subst_value="True">$(arg target_classes)</rosparam>
+    <param name="stop_distance" value="$(arg stop_distance)" />
+    <!-- 以下为核心参数默认值（一般无需改；仅实车调参时按需覆盖） -->
+    <param name="hfov" value="70.0" />
+    <param name="kp_angular" value="2.2" />
+    <param name="max_wz" value="0.60" />
+    <param name="approach_vx" value="0.12" />
+    <param name="confirm_frames" value="3" />
+    <param name="loss_frames" value="10" />
+    <param name="max_seconds" value="90.0" />
+    <param name="laser_halfwin" value="8.0" />
+    <param name="observation_timeout" value="1.5" />
+    <param name="scan_timeout" value="0.6" />
+  </node>
+
+</launch>

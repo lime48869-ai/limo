@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    ============================================================
+    follow_waypoints_demo.launch  v10.5  可选·固定几何航点巡检（不接入 APP）
+    ============================================================
+    定位：本包自研语义巡检（读 semantic_map.json -> 物体前0.3m -> 视觉+激光双确认 ->
+          BLOCKED 诚实跳过）仍是默认与主方案。本 demo 仅为"按固定几何坐标走一圈"的
+          可选备选，不进 APP、不参与默认建图/导航流程。
+    前提：桥的导航栈已提供 move_base（先 roslaunch limo_home_guard 00_bridge.launch，
+          并让 APP 进一次任意导航以拉起 bridge_nav.launch，move_base 才在线）。
+          move_base 的 cmd_vel 已在 bridge_nav.launch remap 到 /cmd_vel_nav 过安全闸，
+          follow_waypoints 不直发 cmd_vel，全部经 move_base 动作下发。
+    用法：
+      1) roslaunch limo_home_guard 00_bridge.launch
+      2) APP 任意点一次导航唤醒 move_base（或单独 roslaunch limo_home_guard bridge_nav.launch）
+      3) roslaunch limo_home_guard follow_waypoints_demo.launch
+      4) rostopic pub /start_journey std_msgs/Empty -1   # 开始按 CSV 逐点巡检
+    CSV 列格式（follow_waypoints 源码 saved_path/pose.csv 真实列序）：
+      x,y,z,qx,qy,qz,qw   （位置米 + 四元数姿态，无表头）
+    ============================================================
+  -->
+
+  <!-- 示例航点文件：可换成自己录的 pose.csv（同列序） -->
+  <arg name="csv_path" default="$(find limo_home_guard)/config/waypoints_sample.csv" />
+  <!-- 每个航点到达后停留秒数 -->
+  <arg name="wait_duration" default="5.0" />
+  <!-- move_base 动作服务器名（桥导航栈里就是 move_base，一般不改） -->
+  <arg name="move_base_name" default="move_base" />
+  <arg name="goal_frame_id" default="map" />
+  <arg name="base_frame_id" default="base_link" />
+
+  <node pkg="follow_waypoints" type="follow_waypoints" name="follow_waypoints" output="screen">
+    <param name="csv_path" value="$(arg csv_path)" />
+    <param name="wait_duration" value="$(arg wait_duration)" />
+    <param name="move_base_name" value="$(arg move_base_name)" />
+    <param name="goal_frame_id" value="$(arg goal_frame_id)" />
+    <param name="base_frame_id" value="$(arg base_frame_id)" />
+    <!-- 等待 /start_journey(std_msgs/Empty) 后才开始读 CSV 巡点 -->
+  </node>
+</launch>

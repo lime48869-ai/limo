@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>limo_home_guard</name>
+  <version>10.8.27</version>
+  <description>LIMO 居家监护机器人：安全桥、探索建图、语义导航与巡检。</description>
+  <maintainer email="agilex@example.com">limo_home_guard</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>message_generation</build_depend>
+  <exec_depend>message_runtime</exec_depend>
+
+  <!-- 与 CMake 的公开 catkin 依赖一致，覆盖构建、导出与运行。 -->
+  <depend>roscpp</depend>
+  <depend>rospy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>actionlib</depend>
+  <depend>actionlib_msgs</depend>
+  <depend>tf</depend>
+  <depend>tf2_ros</depend>
+  <depend>move_base</depend>
+  <depend>move_base_msgs</depend>
+  <depend>amcl</depend>
+  <depend>map_server</depend>
+  <depend>costmap_2d</depend>
+  <depend>cv_bridge</depend>
+  <depend>image_transport</depend>
+  <exec_depend>limo_base</exec_depend>
+  <exec_depend>limo_bringup</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>dynamic_reconfigure</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>robot_pose_ekf</exec_depend>
+  <exec_depend>navfn</exec_depend>
+  <exec_depend>teb_local_planner</exec_depend>
+  <exec_depend>dwa_local_planner</exec_depend>
+  <exec_depend>rotate_recovery</exec_depend>
+  <exec_depend>clear_costmap_recovery</exec_depend>
+  <exec_depend>cartographer_ros</exec_depend>
+  <exec_depend>cartographer_ros_msgs</exec_depend>
+  <exec_depend>cartographer</exec_depend>
+  <!-- 备选栈及历史演示入口的依赖；follow_waypoints 由 third_party 源码提供。 -->
+  <exec_depend>gmapping</exec_depend>
+  <exec_depend>slam_karto</exec_depend>
+  <exec_depend>rtabmap_ros</exec_depend>
+  <exec_depend>explore_lite</exec_depend>
+  <exec_depend>follow_waypoints</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>rviz</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-rospkg</exec_depend>
+</package>

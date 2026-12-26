@@ -1,0 +1,9 @@
+# 设置巡检模式服务
+uint8 mode
+uint8 MODE_IDLE=0
+uint8 MODE_AUTO_PATROL=1
+uint8 MODE_REMOTE_CONTROL=2
+uint8 MODE_RETURN_TO_CHARGE=3
+---
+bool success
+string message

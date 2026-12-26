@@ -1,0 +1,43 @@
+# ============================================================================
+# move_base_params.yaml   limo_home_guard v10.0
+# move_base 顶层参数。v10：局部规划器由 DWA 切换为 TEB。
+# 安全：线速度上限 0.2m/s、min_vel_x=0（禁倒车），详见 teb_local_planner_params.yaml。
+# ============================================================================
+shutdown_costmaps: false
+
+# Jetson Nano 4GB 同时跑视觉检测，控制器频率 5Hz 减实时压力
+controller_frequency: 5.0
+# TF 抖动/高负载时给控制器与规划器更长等待，而非很快判失败
+controller_patience: 6.0
+planner_frequency: 1.0
+planner_patience: 8.0
+oscillation_timeout: 10.0
+oscillation_distance: 0.2
+
+# 全局规划器：navfn/NavfnROS，允许在未知栅格上规划（建图/探索到未知区域）
+base_global_planner: "navfn/NavfnROS"
+# base_global_planner: "global_planner/GlobalPlanner"  # 备选
+NavfnROS:
+  allow_unknown: true
+  planner_window_x: 0.0
+  planner_window_y: 0.0
+  default_tolerance: 0.1
+
+# 局部规划器：v10 由 DWA 切换为 TEB（差速窄道更顺滑，Nano 上已关闭同伦多路径降配）
+base_local_planner: "teb_local_planner/TebLocalPlannerROS"
+# base_local_planner: "dwa_local_planner/DWAPlannerROS"  # 旧版备选
+
+# 恢复行为（v10.4.1）：清图 → 原地旋转 → 再清图，逐级脱困。
+#   rotate_recovery 原地转身（navigation 官方包，Melodic 可用）：配合
+#   laser_safety_stop 的 spin 模式（旋转时前向急停自动禁用），不会被急停打断。
+# 说明：ROS1 Melodic 没有 back_up_recovery（那是 ROS2/Nav2 的），卡住后的短后退
+#   由 frontier_explorer 自研（_back_up），不依赖额外插件。
+recovery_behavior_enabled: true
+clearing_rotation_allowed: true
+recovery_behaviors:
+  - name: "conservative_reset"
+    type: "clear_costmap_recovery/ClearCostmapRecovery"
+  - name: "rotate_recovery"
+    type: "rotate_recovery/RotateRecovery"
+  - name: "aggressive_reset"
+    type: "clear_costmap_recovery/ClearCostmapRecovery"

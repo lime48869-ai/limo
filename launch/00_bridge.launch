@@ -1,0 +1,209 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="bumper_topic" default="$(optenv LIMO_BUMPER_TOPIC)" />
+  <!-- X2L sparse mode: density and angular gaps are diagnostics; zero is missing, never clear. -->
+  <arg name="scan_profile" default="x2l_sparse" />
+  <!-- v10.4: SLAM 选型，由 start_home_guard.sh 以 slam_type:=$SLAM 传入；默认 cartographer（建图稳定），可选 rtabmap/karto/gmapping -->
+  <arg name="slam_type" default="cartographer" />
+  <!-- v10.2 #41: 探索器选型 self=自研加固 frontier(默认) / lite=explore_lite 备选栈 -->
+  <arg name="explorer" default="self" />
+  <!-- v10.5: 导航期定位方式 amcl=成熟AMCL(默认，旧栈) / cartographer=Cartographer纯定位(加载home_map.pbstream) -->
+  <arg name="localization" default="amcl" />
+  <!-- v10.6: 导航模式 visual_first=视觉优先ObjectNav(默认,地图只做粗导航+全程在线视觉+进程内视觉伺服对接)
+              / map_only=v10.5 纯地图+到达后被动视觉激光双确认旧栈(一键回滚)。
+              由 start_home_guard.sh 以 nav_mode:=$NAV_MODE 传入。 -->
+  <arg name="nav_mode" default="visual_first" />
+
+  <!--
+    ============================================================
+    00_bridge.launch  常驻待命桥 v10.0（小车上电后由一键脚本/桌面图标启动）
+    ============================================================
+    只启动：底盘 + 雷达 + 检测/视频 + 8889 TCP 控制服务，作为手机 APP 的常驻入口。
+      - APP 发建图指令：桥拉起桥接专用 bridge_mapping.launch
+        （Cartographer+TEB+frontier_v10+语义建图+自动存图，物理上不含底盘/检测），完成关子进程回待命；
+      - APP 发导航(冰箱等)或自动巡检：桥拉起桥接专用 bridge_nav.launch
+        （仅 map_server+ekf+amcl+TEB move_base，复用常驻底盘/检测/8889，绝不起第二个同名节点），
+        读 semantic_map.json 做语义导航/巡检；
+      - 建图栈与导航栈互斥，由桥保证同一时刻只跑一个。
+    v10.0 关键变更：SLAM 默认 Cartographer（可切 karto/gmapping）；局部规划器 TEB（禁倒车）；
+      定位默认 origin 起点先验+一致性校验（车不在起点诚实报错，不硬导航）；
+      到达确认视觉+激光双确认（坐标自洽但看不到目标=failed，根治假到达）。
+    用法（一般由桌面图标一键启动，无需手敲）：
+      roslaunch limo_home_guard 00_bridge.launch
+      roslaunch limo_home_guard 00_bridge.launch slam_type:=karto
+    ============================================================
+  -->
+
+  <!-- 1. 底盘 + 雷达（常驻，建图/导航子进程复用，不重复占用串口） -->
+  <include file="$(find limo_bringup)/launch/limo_start.launch">
+    <arg name="pub_odom_tf" value="false" />
+  </include>
+
+  <!-- 1a. v10.3 运动安全闸（常驻、唯一实例）：三通道 manual/nav/explore 分别限速后仲裁，
+         唯一输出 /cmd_vel 给底盘。手动(manual)允许低速后退(-0.15)，低于emergency；
+         自动(nav/explore/emergency)默认禁倒车。move_base 在 mapping/nav 子 launch
+         里 remap 到对应通道；frontier 发 explore、tcp 手动发 manual、自动发 nav。 -->
+  <node pkg="limo_home_guard" type="cmd_vel_safety_gate.py" name="cmd_vel_safety_gate" output="screen" required="true">
+    <param name="require_entry_policy" value="true" />
+    <param name="max_linear" value="0.2" />
+    <param name="manual_back" value="0.15" />
+    <param name="auto_back" value="0.04" />
+    <param name="emergency_back" value="0.0" />
+    <!-- v10.7.0：/motion_permit String {cmd: stop/resume, epoch: int}；
+         /safety/health 必须由激光节点墙钟定时发布，新鲜健康且许可有效才放行。 -->
+    <param name="require_safety_health" value="true" />
+    <param name="manual_angular" value="0.8" />
+    <param name="auto_angular" value="0.6" />
+    <param name="ttl" value="0.3" />
+    <param name="emergency_topic" value="/cmd_vel_emergency" />
+    <param name="manual_topic" value="/cmd_vel_manual" />
+    <param name="nav_topic" value="/cmd_vel_nav" />
+    <param name="explore_topic" value="/cmd_vel_explore" />
+    <param name="bumper_topic" value="$(arg bumper_topic)" />
+    <param name="output_topic" value="/cmd_vel" />
+  </node>
+
+  <!-- 1a-bis. v10.4 前向激光急停硬闸门（常驻）：直接订阅 /scan，不依赖 TF/move_base。
+         normal 前向 0.20m 内有障碍即经 emergency 最高优先级强制零速（emergency>manual>
+         nav>explore）；窄门蠕行由 frontier 发 /motion_mode=narrow 临时降到 0.12m。
+         根治 v10.3 建图 move_base 在 TF 持续失效时盲开撞东西。 -->
+  <node pkg="limo_home_guard" type="laser_safety_stop.py" name="laser_safety_stop" output="screen" required="true">
+    <param name="allow_zero_placeholders" value="$(eval arg('scan_profile') == 'x2l_sparse')" />
+    <param name="min_valid_ratio" value="$(eval 0.35 if arg('scan_profile') == 'x2l_sparse' else 0.6)" />
+    <param name="min_sector_valid_ratio" value="$(eval 0.40 if arg('scan_profile') == 'x2l_sparse' else 0.8)" />
+    <param name="max_missing_angle_deg" value="2.0" />
+    <param name="normal_stop_dist" value="0.20" />
+    <param name="narrow_stop_dist" value="0.12" />
+    <param name="spin_stop_dist" value="0.12" />
+    <param name="scan_timeout" value="0.6" />
+    <param name="escape_back" value="false" />
+    <param name="stamp_max_age" value="0.6" />
+    <param name="half_fov_deg" value="30.0" />
+    <param name="hysteresis" value="0.05" />
+    <param name="emergency_topic" value="/cmd_vel_emergency" />
+    <param name="status_topic" value="/safety_status" />
+  </node>
+
+  <!-- 1b. 检测+视频服务（常驻，全程提供 8890 视频/8888 检测；模型由桥经 /detection/model_set 热切换）
+         待命与建图：家居COCO；巡检：桥发布 patrol 后热切换为火灾+摔倒。
+         建图/导航子栈以 use_detection:=false 复用本节点，避免重复占用摄像头与端口。 -->
+  <node pkg="limo_home_guard" type="detection_server.py" name="detection_server" output="screen">
+    <env name="LD_LIBRARY_PATH" value="$(find limo_home_guard)/lib:/opt/ros/melodic/lib:/usr/lib/aarch64-linux-gnu" />
+    <param name="model_set" value="mapping" />
+    <param name="max_capture_age_sec" value="1.5" />
+    <param name="model_coco" value="$(find limo_home_guard)/models/coco/yolov8n.pt" />
+    <param name="model_fire" value="$(find limo_home_guard)/models/fire/best.pt" />
+    <param name="model_fall" value="$(find limo_home_guard)/models/fall/yolov8n-pose.pt" />
+    <param name="conf_coco" value="0.5" />
+    <param name="conf_fire" value="0.25" />
+    <param name="conf_fall" value="0.35" />
+    <param name="fall_trunk_angle" value="30.0" />
+    <param name="fall_box_ratio" value="1.15" />
+    <param name="fall_confirm_frames" value="3" />
+    <param name="camera_index" value="0" />
+    <param name="detect_interval" value="15" />
+    <param name="jpeg_quality" value="50" />
+    <param name="enable_alert_pub" value="true" />
+  </node>
+
+  <!-- 2. 8889 控制桥：对接手机 APP，按需拉起/关闭建图栈与导航栈 -->
+  <node pkg="limo_home_guard" type="tcp_control_server.py" name="tcp_control_server" output="screen">
+    <param name="port" value="8889" />
+    <param name="linear_speed" value="0.2" />
+    <param name="angular_speed" value="1.0" />
+    <param name="enable_status_push" value="true" />
+
+    <!-- v10.0 SLAM 选型（cartographer/karto/gmapping），由 launch arg slam_type 传入 -->
+    <param name="slam_type" value="$(arg slam_type)" />
+
+    <!-- v10.5 导航期定位方式 amcl(默认)|cartographer，由 launch arg localization 传入；
+         cartographer 时 bridge_nav.launch 用 cartographer_node 加载 home_map.pbstream 纯定位 -->
+    <param name="localization" value="$(arg localization)" />
+
+    <!-- 建图栈（桥接专用 launch，物理上不含底盘/检测，复用本桥常驻节点，杜绝同名节点冲突） -->
+    <!-- v10.2 #41: EXPLORER=lite 时拉起 bridge_mapping_explorelite.launch（仅 cartographer） -->
+    <param name="mapping_launch" value="$(eval 'bridge_mapping_explorelite.launch' if arg('explorer') == 'lite' else 'bridge_mapping.launch')" />
+    <param name="save_wait" value="10.0" />
+    <param name="grid_map_prefix" value="$(find limo_home_guard)/maps/home_map" />
+    <!-- 子进程日志统一落到包内 logs/ 目录，排查时直接打包该文件夹即可 -->
+    <param name="mapping_log" value="$(find limo_home_guard)/logs/limo_mapping.log" />
+
+    <!-- 导航栈（桥接专用 launch：map_server+robot_pose_ekf+amcl+move_base；底盘/检测/8889 复用本桥） -->
+    <param name="nav_launch" value="bridge_nav.launch" />
+    <param name="nav_log" value="$(find limo_home_guard)/logs/limo_nav.log" />
+    <param name="nav_server_wait" value="90.0" />
+    <param name="nav_goal_timeout" value="180.0" />
+
+    <!-- 语义地图（文字导航“冰箱”与自动巡检点都从这里取坐标） -->
+    <param name="semantic_map" value="$(find limo_home_guard)/maps/semantic_map.json" />
+    <param name="patrol_min_obs" value="2" />
+    <param name="patrol_max_points" value="128" />
+    <param name="patrol_dwell" value="5.0" />
+    <param name="patrol_mode" value="cruise" />
+    <param name="cruise_max_seconds" value="1800.0" />
+
+    <!-- 默认 global。可先尝试已保存原点附近的激光匹配初值；新扫描验收失败后进入全局重定位。 -->
+    <param name="reloc_spin" value="true" />
+    <param name="reloc_mode" value="global" />
+    <param name="local_seed_enabled" value="true" />
+    <param name="reloc_spin_rate" value="0.35" />
+    <param name="reloc_spin_angle" value="6.2832" />
+    <param name="reloc_settle" value="2.5" />
+    <param name="reloc_max_attempts" value="2" />
+    <param name="reloc_cov_xy" value="0.15" />
+    <param name="reloc_cov_a" value="0.12" />
+    <param name="object_stop_distance" value="0.3" />
+
+    <!-- v10.6 视觉优先 ObjectNav：nav_mode=visual_first(默认)进程内视觉伺服对接 / map_only 旧栈回滚。
+         对接在 tcp_control_server 进程内直接 import visual_servo_core 跑闭环，发 /cmd_vel_nav，
+         不跨进程发 dock 命令。下列 servo_* 透传给 visual_servo_core.ServoConfig。 -->
+    <param name="nav_mode" value="$(arg nav_mode)" />
+    <param name="coarse_standoff" value="1.0" />
+    <param name="coarse_nav_radius" value="1.2" />
+    <param name="coarse_reached_radius" value="1.2" />
+    <param name="vision_confirm_frames" value="2" />
+    <param name="start_scan_speed" value="0.4" />
+    <param name="servo_stop_distance" value="0.3" />
+    <param name="servo_hfov" value="70.0" />
+    <param name="servo_kp_angular" value="2.2" />
+    <param name="servo_max_wz" value="0.6" />
+    <param name="servo_approach_vx" value="0.12" />
+    <param name="servo_confirm_frames" value="3" />
+    <param name="servo_loss_frames" value="10" />
+    <param name="servo_max_seconds" value="90.0" />
+    <param name="detection_runtime_topic" value="/detection/runtime" />
+
+    <!-- ================= v10.7.0 导航可靠性参数 ================= -->
+    <!-- 手动"连续"指令的 dead-man lease：超过该时长没有新 motion 指令就自动停。
+         有限距离/角度的单次动作不受此限（最多 max_manual_duration 秒）。 -->
+    <param name="manual_command_timeout" value="0.75" />
+    <param name="max_manual_duration" value="60.0" />
+    <!-- 检测必须带采集元数据(frame_id/capture_stamp/publisher_session)；
+         新旧检测节点不可混用，缺失即拒绝（避免把重发旧帧当新证据）。 -->
+    <param name="require_detection_metadata" value="true" />
+    <!-- 物体导航只接受 v10.7.0 投影的语义地图；旧图必须重建，避免坐标口径错误。 -->
+    <param name="require_current_semantic_projection" value="true" />
+    <!-- 目标检测最低置信度（进入视觉伺服/粗导航抢占用）。 -->
+    <param name="target_confidence" value="0.5" />
+    <!-- 检测帧与激光帧的最大时间差；超过则不使用该观测（Nano 推理较慢，暂给 0.5s）。 -->
+    <param name="servo_sync_tolerance" value="0.5" />
+    <!-- 检测持久化窗口：最新帧漏检时允许沿用的旧检出时长（超过即按丢失处理）。 -->
+    <param name="detect_persist_sec" value="0.5" />
+
+    <!-- v10.0 到达确认：move_base 到物体前0.3m后进入视觉+激光双确认状态机——
+         切检测模型到all，原地左右扫120°，连续≥3帧YOLO检出目标且bbox居中 + 激光正前方0.25~0.45m
+         才宣布arrived；坐标自洽但视觉看不到=failed（根治假到达）。arrival_verify 作为前置坐标粗筛。
+         AprilTag 预留接口默认关闭（use_apriltag=false）。 -->
+    <param name="arrival_verify" value="true" />
+    <param name="arrival_dist_tol" value="0.5" />
+    <param name="arrival_retry" value="1" />
+    <!-- 失败后“盲区盲退”默认关闭：本车雷达前向 180° 看不到后方，自动后退有撞物/撞人风险。
+         仅当确认后方空旷或加装后向传感器时才置 true（后退≤0.2m、0.08m/s）。 -->
+    <param name="backup_recovery" value="false" />
+    <param name="backup_dist" value="0.2" />
+    <param name="backup_speed" value="0.08" />
+
+    <!-- 建图/导航子进程需要的 conda 环境（YOLO/ultralytics 所在），留空则不激活 -->
+    <param name="conda_env" value="client-py38" />
+  </node>
+</launch>

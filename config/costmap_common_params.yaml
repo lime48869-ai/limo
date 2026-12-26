@@ -1,0 +1,29 @@
+# 共同代价地图参数
+obstacle_range: 2.5
+raytrace_range: 3.0
+footprint: [[0.16, 0.125], [0.16, -0.125], [-0.16, -0.125], [-0.16, 0.125]]  # v10.2 车宽上界0.25
+# robot_radius: 0.18  # 如果用圆形足迹，取消注释并注释footprint
+inflation_radius: 0.35
+cost_scaling_factor: 3.0
+
+observation_sources: laser_scan
+laser_scan:
+  topic: /scan
+  data_type: LaserScan
+  expected_update_rate: 0.5
+  marking: true
+  clearing: true
+  min_obstacle_height: 0.0
+  max_obstacle_height: 0.5
+
+# v10.8 explicit plugin namespace
+obstacle_layer:
+  observation_sources: laser_scan
+  laser_scan:
+    topic: /scan
+    data_type: LaserScan
+    expected_update_rate: 0.5
+    marking: true
+    clearing: true
+    min_obstacle_height: 0.0
+    max_obstacle_height: 0.5

@@ -1,0 +1,2 @@
+v10.8.27 20261127-r4
+2026-11-27 hardware and navigation evidence audit

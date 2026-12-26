@@ -1,0 +1,35 @@
+# ============================================================================
+# global_costmap_explore.yaml   limo_home_guard v10.0  建图期全局代价地图
+# 与导航期 global_costmap_params.yaml 的区别：建图时地图在持续增长，
+# 故 static_map=false、track_unknown_space=true，用 obstacle_layer + inflation_layer
+# 实时融合激光，而不是从一张固定静态地图加载。
+# ============================================================================
+global_costmap:
+  global_frame: map
+  robot_base_frame: base_link
+  update_frequency: 1.0
+  publish_frequency: 0.5
+  # 建图期地图本身在变，不绑静态地图文件
+  static_map: false
+  rolling_window: false
+  # Initial extent only; StaticLayer resizes it to the incoming SLAM map.
+  width: 50.0
+  height: 50.0
+  resolution: 0.05
+  origin_x: -25.0
+  origin_y: -25.0
+  transform_tolerance: 1.0
+  # 关键：保留未知空间，全局规划器(NavfnROS allow_unknown=true)才能往未知前沿走
+  track_unknown_space: true
+  # Persistent SLAM occupancy + current scan obstacles + inflation costs.
+  plugins:
+    - {name: static_layer, type: "costmap_2d::StaticLayer"}
+    - {name: obstacle_layer, type: "costmap_2d::ObstacleLayer"}
+    - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+
+  # v10.8: StaticLayer also accepts a live SLAM OccupancyGrid.
+  static_layer:
+    map_topic: /map
+    first_map_only: false
+    subscribe_to_updates: true
+    track_unknown_space: true

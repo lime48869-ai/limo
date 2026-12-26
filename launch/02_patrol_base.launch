@@ -1,0 +1,141 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    02_patrol_base.launch  导航 + 自动巡检（定点导航/巡检，使用 amcl + move_base）
+    ============================================================================
+    两种启动方式：
+      A) 手动独立运行（自带底盘雷达、8889服务、巡检状态机、rviz）：
+           roslaunch limo_home_guard 02_patrol_base.launch
+      B) 被常驻桥 00_bridge 的 8889 服务按需拉起（复用常驻底盘雷达与8889，只起导航栈）：
+           roslaunch limo_home_guard 02_patrol_base.launch \
+               start_base:=false use_tcp:=false use_patrol_sm:=false use_rviz:=false
+    建图(01)与导航(02)互斥，由桥保证同一时刻只跑一个。
+    注意：amcl 初始位姿设为建图原点(0,0,0)，导航启动时请把车放在建图起点附近、朝向一致。
+  -->
+
+  <!-- 开关参数 -->
+  <arg name="start_base" default="true" />          <!-- B方式传false：复用常驻底盘雷达 -->
+  <arg name="use_tcp" default="false" />             <!-- B方式传false：8889由常驻桥提供 -->
+  <arg name="use_patrol_sm" default="true" />       <!-- B方式传false：巡检由桥的语义巡检器负责 -->
+  <arg name="use_rviz" default="true" />            <!-- B方式传false：无头运行省资源 -->
+  <arg name="use_detection" default="true" />       <!-- 巡检多模型检测（火灾+摔倒） -->
+  <arg name="map_file" default="$(find limo_home_guard)/maps/home_map.yaml" />
+
+  <!-- 1. LIMO 底盘 + 雷达（桥接模式下由 00_bridge 提供，跳过） -->
+  <group if="$(arg start_base)">
+    <include file="$(find limo_bringup)/launch/limo_start.launch">
+      <arg name="pub_odom_tf" value="false" />
+    </include>
+  </group>
+
+  <!-- 独立导航入口自带安全链；桥接时 start_base=false 复用常驻安全节点。 -->
+  <group if="$(arg start_base)">
+    <node pkg="limo_home_guard" type="cmd_vel_safety_gate.py" name="cmd_vel_safety_gate" output="screen" required="true">
+    <param name="require_entry_policy" value="true" />
+      <param name="max_linear" value="0.2" />
+      <param name="manual_back" value="0.15" />
+      <param name="auto_back" value="0.0" />
+      <param name="emergency_back" value="0.0" />
+      <param name="require_safety_health" value="true" />
+      <param name="ttl" value="0.3" />
+      <param name="output_topic" value="/cmd_vel" />
+    </node>
+    <node pkg="limo_home_guard" type="laser_safety_stop.py" name="laser_safety_stop" output="screen" required="true">
+      <param name="normal_stop_dist" value="0.20" />
+      <param name="narrow_stop_dist" value="0.12" />
+      <param name="spin_stop_dist" value="0.12" />
+      <param name="scan_timeout" value="0.6" />
+      <param name="escape_back" value="false" />
+      <param name="stamp_max_age" value="0.6" />
+    </node>
+  </group>
+
+  <!-- 2. 地图服务：加载已建好的栅格地图 -->
+  <node pkg="map_server" type="map_server" name="map_server" args="$(arg map_file)" output="screen" />
+
+  <!-- 3. AMCL 自适应蒙特卡洛定位 -->
+  <node pkg="amcl" type="amcl" name="amcl" output="screen">
+    <param name="use_map_topic" value="true" />
+    <param name="odom_frame_id" value="odom" />
+    <param name="base_frame_id" value="base_link" />
+    <param name="global_frame_id" value="map" />
+    <param name="odom_alpha1" value="0.2" />
+    <param name="odom_alpha2" value="0.2" />
+    <param name="odom_alpha3" value="0.2" />
+    <param name="odom_alpha4" value="0.2" />
+    <param name="odom_alpha5" value="0.2" />
+    <param name="laser_max_beams" value="60" />
+    <param name="min_particles" value="500" />
+    <param name="max_particles" value="2000" />
+    <param name="kld_err" value="0.05" />
+    <param name="kld_z" value="0.99" />
+    <param name="laser_z_hit" value="0.5" />
+    <param name="laser_z_short" value="0.05" />
+    <param name="laser_z_max" value="0.05" />
+    <param name="laser_z_rand" value="0.5" />
+    <param name="laser_sigma_hit" value="0.2" />
+    <param name="laser_lambda_short" value="0.1" />
+    <param name="laser_model_type" value="likelihood_field" />
+    <param name="update_min_d" value="0.25" />
+    <param name="update_min_a" value="0.2" />
+    <param name="initial_pose_x" value="0.0" />
+    <param name="initial_pose_y" value="0.0" />
+    <param name="initial_pose_a" value="0.0" />
+    <param name="initial_cov_xx" value="0.25" />
+    <param name="initial_cov_yy" value="0.25" />
+    <param name="initial_cov_aa" value="0.07" />
+  </node>
+
+  <!-- 4. move_base 路径规划 -->
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <remap from="cmd_vel" to="/cmd_vel_nav" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/dwa_local_planner_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+  </node>
+
+  <!-- 5. 巡检状态机（仅手动独立运行时启动；桥接模式下由 tcp_control_server 的语义巡检器负责） -->
+  <group if="$(arg use_patrol_sm)">
+    <rosparam command="load" file="$(find limo_home_guard)/config/patrol.yaml" />
+    <node pkg="limo_home_guard" type="patrol_state_machine.py" name="patrol_state_machine" output="screen">
+      <!-- 旧状态机直发的是远程人工指令/停车；导航目标由 move_base 发 nav。 -->
+      <remap from="/cmd_vel" to="/cmd_vel_manual" />
+      <param name="patrol/linear_speed" value="0.2" />
+      <param name="waypoints_file" value="$(find limo_home_guard)/maps/patrol_waypoints.yaml" />
+    </node>
+  </group>
+
+  <!-- 6. 巡检多模型检测：火灾 best.pt + 摔倒 yolov8n-pose.pt（缺模型自动跳过） -->
+  <group if="$(arg use_detection)">
+    <node pkg="limo_home_guard" type="detection_server.py" name="detection_server" output="screen">
+      <env name="LD_LIBRARY_PATH" value="$(find limo_home_guard)/lib:/opt/ros/melodic/lib:/usr/lib/aarch64-linux-gnu" />
+      <param name="model_set" value="patrol" />
+      <param name="max_capture_age_sec" value="1.5" />
+      <param name="model_fire" value="$(find limo_home_guard)/models/fire/best.pt" />
+      <param name="model_fall" value="$(find limo_home_guard)/models/fall/yolov8n-pose.pt" />
+      <param name="conf_fire" value="0.25" />
+      <param name="conf_fall" value="0.35" />
+      <param name="fall_trunk_angle" value="30.0" />
+      <param name="fall_box_ratio" value="1.15" />
+      <param name="fall_confirm_frames" value="3" />
+      <param name="camera_index" value="0" />
+      <param name="detect_interval" value="15" />
+      <param name="jpeg_quality" value="50" />
+      <param name="enable_alert_pub" value="true" />
+    </node>
+  </group>
+
+  <!-- 7. 已禁用旧嵌入式 TCP/app_bridge：当前控制桥会自行拉起导航栈，与本历史
+       栈不兼容，不能用 use_tcp:=true 或直接启动 app_bridge.py 共用 8889。
+       APP 模式请独立使用 00_bridge.launch，不与本独立入口同时运行。 -->
+
+  <!-- 8. RViz（桥接无头模式下不启动） -->
+  <group if="$(arg use_rviz)">
+    <node pkg="rviz" type="rviz" name="rviz"
+          output="screen" />
+  </group>
+
+</launch>

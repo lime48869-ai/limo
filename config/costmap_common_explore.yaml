@@ -1,0 +1,53 @@
+# ============================================================================
+# costmap_common_explore.yaml   limo_home_guard v10.0  建图/探索期共用代价地图
+# 与导航期 costmap_common_params.yaml 的区别：本文件面向"地图在不断增长"的建图阶段。
+# 被 bridge_mapping*.launch 同时加载到 global_costmap 与 local_costmap 命名空间。
+# ============================================================================
+
+# 障碍观测与射线追踪范围
+obstacle_range: 2.5
+raytrace_range: 3.0
+
+# 机器人外形(与安全约束一致)
+footprint: [[0.16, 0.125], [0.16, -0.125], [-0.16, -0.125], [-0.16, 0.125]]  # v10.2 车宽上界0.25
+
+# 膨胀：v10.2 #39 由 0.35 降到 0.18。建图探索阶段需要穿过 0.40~0.68m 的窄门/小口，
+# 0.35 会让规划器在 0.5m 门口因代价过高不敢过（车在门口徘徊）。硬碰撞仍由 footprint
+# 外接多边形判定（半宽 0.125），降 inflation 只减小"高代价缓冲"、不削弱碰撞安全；
+# 配合建图专用 TEB（min_obstacle_dist=0.10）与全程限速 0.2m/s 贴边慢行。导航期仍用
+# costmap_common_params.yaml 的保守膨胀，不受影响。
+inflation_radius: 0.18
+cost_scaling_factor: 3.0
+
+# 激光观测源：/scan（YDLIDAR X2L，8Hz），标记与清除都开
+observation_sources: laser_scan
+laser_scan:
+  topic: /scan
+  sensor_frame: laser_link
+  data_type: LaserScan
+  expected_update_rate: 0.5
+  marking: true
+  clearing: true
+  min_obstacle_height: 0.0
+  max_obstacle_height: 0.5
+
+# 建图期 global_costmap 需要知道"未知区域"：track_unknown_space=true 让全局规划
+# 可以在未知栅格上规划到前沿(配 NavfnROS.allow_unknown=true)。本开关在
+# global_costmap_explore.yaml 内按命名空间真正打开。
+
+# v10.8 explicit plugin namespace
+obstacle_layer:
+  observation_sources: laser_scan
+  laser_scan:
+    topic: /scan
+    sensor_frame: laser_link
+    data_type: LaserScan
+    expected_update_rate: 0.5
+    marking: true
+    clearing: true
+    min_obstacle_height: 0.0
+    max_obstacle_height: 0.5
+  
+  # 建图期 global_costmap 需要知道"未知区域"：track_unknown_space=true 让全局规划
+  # 可以在未知栅格上规划到前沿(配 NavfnROS.allow_unknown=true)。本开关在
+  # global_costmap_explore.yaml 内按命名空间真正打开。

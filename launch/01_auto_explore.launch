@@ -1,0 +1,242 @@
+<!--
+  ============================================================
+  阶段0：自动探索建图（含语义建图）
+  功能：启动底盘+雷达+gmapping建图+自动探索+YOLO语义标注
+  两种探索模式：
+    use_explore_lite:=false  回溯法探索（默认，创新点，不依赖move_base）
+    use_explore_lite:=true   explore_lite 前沿探索（成熟方案，需move_base）
+  语义建图：
+    use_semantic:=true       启用YOLO检测+语义地图标注（默认）
+    use_semantic:=false      纯几何建图
+  用法：
+    roslaunch limo_home_guard 01_auto_explore.launch
+    roslaunch limo_home_guard 01_auto_explore.launch use_semantic:=false
+  建图完成后（v8.3 起自动）：
+    全覆盖时探索节点广播 COMPLETE，explore_monitor 自动执行 map_saver，
+    在 maps/ 下生成 home_map.pgm + home_map.yaml（无需手动操作）。
+  人觉得"已经建够了"想提前收尾（另一终端）：
+    rostopic pub -1 /explore_command std_msgs/String "data: 'finish'"
+  若需纯手动存栅格图（gmapping 仍在运行时）：
+    rosrun map_server map_saver -f ~/agilex_ws/src/limo_home_guard/maps/home_map
+  注意：rviz 只是可视化，不产生也不保存地图；栅格图来自 gmapping，必须经 map_saver 落盘。
+  语义地图由 semantic_mapper 自动保存到 maps/semantic_map.json（每10s增量、退出存最终版）。
+  ============================================================
+-->
+<launch>
+  <!-- 参数 -->
+  <arg name="use_cartographer" default="false" />
+  <arg name="use_explore_lite" default="false" />
+  <arg name="use_semantic" default="true" />
+  <!-- start_base=true(默认,手动roslaunch时自带底盘雷达)；被 00_bridge 的8889服务拉起时传 false，复用常驻底盘，避免重复占用串口/雷达 -->
+  <arg name="start_base" default="true" />
+  <!-- use_detection=true(默认,手动运行自带检测节点)；被常驻桥拉起时传 false，复用桥里常驻的 detection_server（同一摄像头/8888/8890，避免重复占用） -->
+  <arg name="use_detection" default="true" />
+
+  <!-- 1. 启动 LIMO 底盘 + 雷达（桥接模式下由 00_bridge 提供，跳过） -->
+  <group if="$(arg start_base)">
+    <include file="$(find limo_bringup)/launch/limo_start.launch">
+      <arg name="pub_odom_tf" value="false" />
+    </include>
+  </group>
+
+  <!-- 独立入口自带唯一安全链；start_base=false 时复用常驻桥的安全节点。 -->
+  <group if="$(arg start_base)">
+    <node pkg="limo_home_guard" type="cmd_vel_safety_gate.py" name="cmd_vel_safety_gate" output="screen" required="true">
+    <param name="require_entry_policy" value="true" />
+      <param name="max_linear" value="0.2" />
+      <param name="manual_back" value="0.15" />
+      <param name="auto_back" value="0.0" />
+      <param name="emergency_back" value="0.0" />
+      <param name="require_safety_health" value="true" />
+      <param name="ttl" value="0.3" />
+      <param name="output_topic" value="/cmd_vel" />
+    </node>
+    <node pkg="limo_home_guard" type="laser_safety_stop.py" name="laser_safety_stop" output="screen" required="true">
+      <param name="normal_stop_dist" value="0.20" />
+      <param name="narrow_stop_dist" value="0.12" />
+      <param name="spin_stop_dist" value="0.12" />
+      <param name="scan_timeout" value="0.6" />
+      <param name="escape_back" value="false" />
+      <param name="stamp_max_age" value="0.6" />
+    </node>
+  </group>
+
+  <!-- 2. 启动建图算法 -->
+  <group if="$(arg use_cartographer)">
+    <include file="$(find limo_bringup)/launch/limo_cartographer.launch" />
+  </group>
+  <group unless="$(arg use_cartographer)">
+    <include file="$(find limo_bringup)/launch/limo_gmapping.launch" />
+  </group>
+
+  <!-- 3. move_base（仅前沿探索需要） -->
+  <group if="$(arg use_explore_lite)">
+    <node pkg="move_base" type="move_base" name="move_base" output="screen">
+      <remap from="cmd_vel" to="/cmd_vel_explore" />
+      <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
+      <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />
+      <rosparam file="$(find limo_home_guard)/config/global_costmap_explore.yaml" command="load" />
+      <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+      <rosparam file="$(find limo_home_guard)/config/dwa_local_planner_params.yaml" command="load" />
+      <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+    </node>
+
+    <!-- explore_lite 前沿探索 -->
+    <node pkg="explore_lite" type="explore" name="explore" output="screen">
+      <param name="costmap_topic" value="move_base/global_costmap/costmap" />
+      <param name="costmap_updates_topic" value="move_base/global_costmap/costmap_updates" />
+      <param name="robot_base_frame" value="base_link" />
+      <param name="frontier_travel_point" value="closest" />
+      <param name="frontier_size" value="0.3" />
+      <param name="min_frontier_size" value="0.5" />
+      <param name="goal_aliasing" value="0.3" />
+      <param name="progress_timeout" value="30.0" />
+      <param name="potential_scale" value="1e-5" />
+      <param name="orientation_scale" value="0.0" />
+      <param name="gain_scale" value="1.0" />
+      <param name="transform_tolerance" value="0.3" />
+      <param name="visualize" value="true" />
+    </node>
+  </group>
+
+  <!-- 4. 自研前沿探索 v8.3（启动环视+目标内缩+抗碎裂+锚点撤出+转向锁定+蠕行+完成自动存图，不依赖move_base） -->
+  <group unless="$(arg use_explore_lite)">
+    <node pkg="limo_home_guard" type="frontier_explorer.py" name="frontier_explorer" output="screen">
+      <remap from="/cmd_vel" to="/cmd_vel_explore" />
+      <param name="max_linear" value="0.2" />
+      <param name="max_angular" value="0.4" />
+      <!-- 安全层三级距离：0.2硬急停/0.28禁前进只转向/0.45减速 -->
+      <param name="emergency_dist" value="0.20" />
+      <param name="stop_dist" value="0.28" />
+      <param name="slow_dist" value="0.45" />
+      <param name="avoid_distance" value="0.35" />
+      <param name="min_frontier_dist" value="1.0" />
+      <!-- v8.7 就近蚕食：只选近处目标由近及远小步推进，不跨桌椅奔袭地图边缘幽灵远点 -->
+      <param name="goal_max_dist" value="3.2" />
+      <param name="near_radius" value="1.8" />
+      <param name="mid_radius" value="2.6" />
+      <param name="escape_max_dist" value="3.5" />
+      <!-- v8.7 朝目标无进展快速判死：20s内到目标距离没缩短0.5m且已脱困到Lv2+，提前放弃换点 -->
+      <param name="progress_giveup_time" value="20.0" />
+      <param name="progress_min_gain" value="0.5" />
+      <!-- v8.8 物理一致性：选点必须过当前激光实测，修地图把桌底/椅间当free的幽灵开口 -->
+      <param name="use_laser_gate" value="1" />
+      <param name="phys_block_dist" value="0.35" />
+      <param name="laser_gate_lookahead" value="0.9" />
+      <param name="w_laser_open" value="1.5" />
+      <param name="ban_radius" value="1.0" />
+      <param name="open_exit_clear_min" value="0.9" />
+      <param name="goal_tolerance" value="0.4" />
+      <param name="stall_time" value="8.0" />
+      <param name="goal_timeout" value="30.0" />
+      <param name="map_update_interval" value="2.0" />
+      <param name="visited_radius" value="0.8" />
+      <!-- 几何通道与脱困参数 -->
+      <param name="robot_radius" value="0.18" />
+      <param name="min_pass_width" value="0.5" />
+      <!-- 脱困终极出口：Lv4本级超时、脱困总超时；超时即放弃当前前沿换目标，杜绝原地左右摇摆 -->
+      <param name="lv4_max_dur" value="14.0" />
+      <param name="recover_total_timeout" value="40.0" />
+      <param name="trail_interval" value="0.5" />
+      <param name="deadend_radius" value="1.0" />
+      <param name="goal_bl_radius" value="0.7" />
+      <param name="recover_min_dur" value="1.0" />
+      <param name="recover_clear_hold" value="0.6" />
+      <param name="recover_escape_move" value="0.35" />
+      <!-- v8 选点层：可达性过滤、失败时空冷却(指数退避)、困局强制换区、前沿打分权重 -->
+      <param name="reach_check" value="1" />
+      <param name="cooldown_base" value="45.0" />
+      <param name="cooldown_max" value="300.0" />
+      <param name="cooldown_radius" value="1.2" />
+      <param name="cooldown_permanent_fails" value="3" />
+      <param name="region_fail_count" value="3" />
+      <param name="region_radius" value="2.5" />
+      <!-- v8.7起困局逃逸距离改由 escape_max_dist 硬上限控制，escape_dist_mult 已弃用(保留默认不读) -->
+      <param name="w_size" value="0.06" />
+      <param name="w_dist" value="1.0" />
+      <param name="w_orient" value="0.6" />
+      <param name="w_novel" value="1.2" />
+      <param name="visited_penalty_r" value="1.0" />
+      <!-- v8.1：启动环视(前向雷达不丢身后)、目标点内缩到free内部、可达性闭运算抗桌椅腿碎裂 -->
+      <param name="init_scan" value="1" />
+      <param name="init_scan_angle" value="6.2832" />
+      <param name="init_scan_speed" value="0.5" />
+      <param name="goal_inset" value="0.45" />
+      <param name="reach_min_obst" value="0.30" />
+      <!-- v8.2：开阔锚点撤出(陷桌椅阵不钉死)、脱困转向锁定(治摇摆)、窄缝低速蠕行 -->
+      <param name="open_space_dist" value="1.0" />
+      <param name="anchor_interval" value="0.5" />
+      <param name="anchor_max" value="40" />
+      <param name="retreat_min" value="0.8" />
+      <param name="retreat_max" value="3.5" />
+      <param name="creep_clear" value="0.24" />
+      <param name="creep_speed" value="0.06" />
+      <param name="lv1_relock_angle" value="1.57" />
+      <param name="crowded_time" value="5.0" />
+      <!-- v8.3：连续几个选点周期无可达前沿才判定完成(防冷却期误判)，完成后自动存图 -->
+      <param name="complete_need" value="3" />
+      <!-- v8.4：地图增长停滞自主完成（真实房间碎前沿永不归零，靠"长期无新增面积+连续目标失败"收尾） -->
+      <param name="map_sample_dt" value="5.0" />
+      <param name="map_stall_min_growth" value="0.01" />
+      <param name="map_stall_min_cells" value="200" />
+      <param name="map_stall_done_time" value="60.0" />
+      <param name="min_explore_time" value="90.0" />
+      <param name="stall_fail_need" value="3" />
+      <!-- v8.5：位姿优先用 map->base_link TF（与map系前沿目标同系）；TF异常自动回退odom -->
+      <param name="use_map_tf" value="true" />
+      <param name="map_frame" value="map" />
+      <param name="base_frame" value="base_link" />
+      <!-- v8.6：完成判定"全局有效开口"闸门，区分真建完与被困；防没建完就误停 -->
+      <param name="eff_frontier_len" value="0.8" />
+      <param name="eff_frontier_free" value="0.4" />
+      <param name="max_explore_time" value="1200.0" />
+    </node>
+  </group>
+
+  <!-- 5a. YOLO检测服务端（建图阶段家居COCO，发布 /yolo_detections 与 8888/8890）
+          手动独立运行时由本栈启动；被常驻桥拉起时 use_detection:=false，复用桥里常驻的 detection_server -->
+  <group if="$(arg use_detection)">
+    <node pkg="limo_home_guard" type="detection_server.py" name="detection_server" output="screen">
+      <env name="LD_LIBRARY_PATH" value="$(find limo_home_guard)/lib:/opt/ros/melodic/lib:/usr/lib/aarch64-linux-gnu" />
+      <param name="model_set" value="mapping" />
+      <param name="max_capture_age_sec" value="1.5" />
+      <param name="model_coco" value="$(find limo_home_guard)/models/coco/yolov8n.pt" />
+      <param name="camera_index" value="0" />
+      <param name="detect_interval" value="15" />
+      <param name="conf_coco" value="0.5" />
+      <param name="jpeg_quality" value="50" />
+      <param name="enable_alert_pub" value="true" />
+    </node>
+  </group>
+
+  <!-- 5b. 语义建图节点（订阅 /yolo_detections 投影到2D地图；桥接时常驻检测节点同样发布该话题）
+          家居白名单 + 多次观测才落盘 -->
+  <group if="$(arg use_semantic)">
+    <node pkg="limo_home_guard" type="semantic_mapper.py" name="semantic_mapper" output="screen">
+      <param name="max_capture_age_sec" value="1.5" />
+      <param name="max_scan_age_sec" value="0.6" />
+      <param name="camera_hfov" value="70.0" />
+      <param name="min_confidence" value="0.5" />
+      <param name="min_persist_obs" value="2" />
+      <param name="single_obs_static_conf" value="0.75" />
+      <param name="require_origin" value="false" />
+      <param name="slam_type" value="$(eval 'cartographer' if arg('use_cartographer') == 'true' else 'gmapping')" />
+      <!-- 单次高置信只保留 candidate；verified 仍需多次与时间跨度达标。 -->
+      <param name="merge_dist" value="0.8" />
+      <!-- v10.6.4：此处删除 v10.6.3 误加的 single_obs_static_conf，恢复原状
+           （该 launch 原本不设此参数；min_persist_obs=2 本身就比 bridge_mapping 宽松）。 -->
+      <param name="consolidate_dist" value="2.5" />
+      <param name="consolidate_use_object_size" value="true" />
+      <param name="fresh_start" value="true" />
+      <param name="save_path" value="$(find limo_home_guard)/maps/semantic_map.json" />
+      <param name="save_interval" value="10.0" />
+    </node>
+  </group>
+
+  <!-- 6. 探索状态监控：收到 COMPLETE（或手动 finish）自动用 map_saver 存栅格地图 -->
+  <node pkg="limo_home_guard" type="explore_monitor.py" name="explore_monitor" output="screen">
+    <param name="save_path" value="$(find limo_home_guard)/maps/home_map" />
+    <param name="save_timeout" value="30.0" />
+  </node>
+
+</launch>

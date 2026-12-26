@@ -1,0 +1,128 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="room_profile" default="small_room" />
+  <!--
+    ============================================================
+    bridge_nav.launch  v10.5  桥接专用·导航 / 语义巡检栈
+    由常驻 00_bridge.launch 的 8889 控制桥在 APP 点“文字导航(冰箱等)”或
+    “开始巡检”时按需拉起。
+    ============================================================
+    本文件【物理上只包含定位+规划必需节点】，绝不包含：
+      × 底盘/雷达/静态 TF（limo_start）——常驻桥 00 已提供
+      × tcp_control_server（8889 桥）——常驻桥本身
+      × detection_server 检测——常驻桥已提供
+      × patrol_state_machine / rviz
+    v10.5 定位方式由 arg localization 切换（默认 amcl，旧栈完全保留）：
+      · amcl（默认）：map_server(home_map.yaml/.pgm) + amcl(map->odom)；
+      · cartographer（纯定位）：不起 map_server/amcl，改起 cartographer_node
+        加载 home_map.pbstream（-load_state_filename）发 map->odom，
+        cartographer_occupancy_grid_node 发 latched /map；此时绝不能再起
+        map_server/amcl，否则 /map 与 map->odom 双发布冲突。
+    两组【共用】：robot_pose_ekf(odom->base_link) + move_base(TEB，cmd_vel->/cmd_vel_nav)。
+    ============================================================
+  -->
+
+  <arg name="map_file" default="$(find limo_home_guard)/maps/home_map.yaml" />
+  <!-- v10.5: 定位方式 amcl(默认，成熟旧栈) | cartographer(Cartographer纯定位，加载pbstream) -->
+  <arg name="localization" default="amcl" />
+
+  <!-- 0. robot_pose_ekf：两组共用，发布 odom->base_link 的 TF。
+         导航栈是独立子进程，必须自带 ekf，否则 map->odom->base_link 在
+         odom->base_link 处断裂。时序安全：桥总是先关闭建图子进程(其 ekf 随之退出)
+         才起导航栈，不会同名并存。 -->
+  <node pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf" output="screen">
+    <param name="output_frame" value="odom" />
+    <param name="base_footprint_frame" value="base_link" />
+    <param name="freq" value="50.0" />
+    <param name="sensor_timeout" value="1.0" />
+    <param name="odom_used" value="true" />
+    <param name="imu_used" value="true" />
+    <param name="vo_used" value="false" />
+    <param name="debug" value="false" />
+    <param name="self_diagnostic" value="false" />
+  </node>
+
+  <!-- ============ 定位方式 A：AMCL（默认，成熟旧栈，一键回滚即此组）============ -->
+  <group if="$(eval localization=='amcl')">
+    <!-- 1. 地图服务：加载已建好的栅格地图（home_map.pgm/.yaml） -->
+    <node pkg="map_server" type="map_server" name="map_server" args="$(arg map_file)" output="screen" />
+
+    <!-- 2. AMCL 自适应蒙特卡洛定位（v10 默认 origin 模式：initial_pose 0,0,0，小协方差） -->
+    <node pkg="amcl" type="amcl" name="amcl" output="screen">
+      <param name="use_map_topic" value="true" />
+      <param name="odom_frame_id" value="odom" />
+      <param name="base_frame_id" value="base_link" />
+      <param name="global_frame_id" value="map" />
+      <param name="odom_alpha1" value="0.2" />
+      <param name="odom_alpha2" value="0.2" />
+      <param name="odom_alpha3" value="0.2" />
+      <param name="odom_alpha4" value="0.2" />
+      <param name="odom_alpha5" value="0.2" />
+      <!-- v10.2 #40: 束数 60->45，Nano 省 CPU；家居短程激光 45 束足够定位 -->
+      <param name="laser_max_beams" value="45" />
+      <!-- v10.2 #40: 粒子 500/2000 -> 300/1200，Nano 4GB 上更稳的实时负载 -->
+      <param name="min_particles" value="300" />
+      <param name="max_particles" value="1200" />
+      <param name="recovery_alpha_slow" value="0.001" />
+      <param name="recovery_alpha_fast" value="0.1" />
+      <param name="kld_err" value="0.05" />
+      <param name="kld_z" value="0.99" />
+      <!-- v10.2 #40: 提高命中权重、压低随机权重，定位更贴地图、减少"乱导航" -->
+      <param name="laser_z_hit" value="0.8" />
+      <param name="laser_z_short" value="0.05" />
+      <param name="laser_z_max" value="0.05" />
+      <param name="laser_z_rand" value="0.1" />
+      <param name="laser_sigma_hit" value="0.2" />
+      <param name="laser_lambda_short" value="0.1" />
+      <param name="laser_model_type" value="likelihood_field" />
+      <!-- v10.2 #40: likelihood_field 最大障碍影响距离 2m，家居房间尺度足够且省算 -->
+      <param name="laser_likelihood_max_dist" value="2.0" />
+      <!-- v10.2 #40: 更密的滤波更新 0.05m/0.04rad，原地环视与慢速下也持续定位 -->
+      <param name="update_min_d" value="0.05" />
+      <param name="update_min_a" value="0.04" />
+      <!-- Jetson Nano 同时跑检测时 map->odom TF 可能滞后几十毫秒；容差给 1s -->
+      <param name="transform_tolerance" value="1.0" />
+      <!-- origin 模式：初始位姿即建图起点(0,0,0)，小协方差表示先验较确定 -->
+      <param name="initial_pose_x" value="0.0" />
+      <param name="initial_pose_y" value="0.0" />
+      <param name="initial_pose_a" value="0.0" />
+      <param name="initial_cov_xx" value="0.25" />
+      <param name="initial_cov_yy" value="0.25" />
+      <param name="initial_cov_aa" value="0.07" />
+    </node>
+  </group>
+
+  <!-- ============ 定位方式 B：Cartographer 纯定位（v10.5，需 home_map.pbstream）============
+       不含 map_server、不含 amcl：map->odom 由 cartographer_node 发，/map 由
+       cartographer_occupancy_grid_node 发。odom->base_link 仍用上方共用的 robot_pose_ekf。 -->
+  <group if="$(eval localization=='cartographer')">
+    <node name="cartographer_node" pkg="cartographer_ros" type="cartographer_node"
+          output="screen" required="true"
+          args="-configuration_directory $(find limo_home_guard)/config
+                -configuration_basename cartographer_2d_localization.lua
+                -load_state_filename $(find limo_home_guard)/maps/home_map.pbstream">
+      <remap from="scan" to="/scan" />
+    </node>
+    <node name="cartographer_occupancy_grid_node" pkg="cartographer_ros"
+          type="cartographer_occupancy_grid_node" output="screen" required="true"
+          args="-resolution 0.05 -publish_period_sec 1.0" />
+  </group>
+
+  <!-- 4. move_base 路径规划（全局+局部代价地图，两组共用；v10 局部规划器 TEB） -->
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <!-- v10.3：速度指令发 /cmd_vel_nav，经安全闸三通道仲裁(手动可抢占/限速0.2)后到 /cmd_vel -->
+    <remap from="cmd_vel" to="/cmd_vel_nav" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <!-- v10：TEB 替代旧 dwa_local_planner_params.yaml -->
+    <rosparam file="$(find limo_home_guard)/config/teb_local_planner_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+    <rosparam if="$(eval arg('room_profile') == 'small_room')"
+              file="$(find limo_home_guard)/config/navigation_small_room.yaml" command="load" />
+    <!-- Navigation only traverses known map space. Exploration has its own policy. -->
+    <param name="NavfnROS/allow_unknown" value="false" />
+  </node>
+
+</launch>

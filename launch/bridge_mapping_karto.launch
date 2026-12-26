@@ -1,0 +1,113 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    ============================================================
+    bridge_mapping_karto.launch  v10.0  slam_karto 备选建图栈
+    ============================================================
+    【与 bridge_mapping.launch 的唯一区别】SLAM 后端由 Cartographer 换成 slam_karto：
+      - 本文件用 ros-melodic-slam-karto 的 slam_karto 节点
+      - 订阅 /scan、使用 odom TF、发 /map 与 map->odom
+      - 其余节点(robot_pose_ekf / move_base(TEB) / frontier_explorer_v10 /
+        semantic_mapper / explore_monitor)与 cartographer 版完全一致
+    【切换方式】由常驻桥/启动脚本通过环境变量 SLAM 选择：
+        SLAM=cartographer (默认) -> 拉起 bridge_mapping.launch
+        SLAM=karto               -> 拉起 bridge_mapping_karto.launch
+      （即 tcp_control_server 的 mapping_launch 按 SLAM 环境变量取对应文件名）
+    【物理自包含】同样不含底盘/雷达/检测/amcl；odom->base_link 仍由本文件自带 ekf 发布。
+    ============================================================
+  -->
+
+  <!-- 1. robot_pose_ekf：odom->base_link（与 cartographer 版一致） -->
+  <node pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf" output="screen">
+    <param name="output_frame" value="odom" />
+    <param name="base_footprint_frame" value="base_link" />
+    <param name="freq" value="50.0" />
+    <param name="sensor_timeout" value="1.0" />
+    <param name="odom_used" value="true" />
+    <param name="imu_used" value="true" />
+    <param name="vo_used" value="false" />
+    <param name="debug" value="false" />
+    <param name="self_diagnostic" value="false" />
+  </node>
+
+  <!-- 2. slam_karto 建图：订阅 /scan、用 odom TF、发 /map 与 map->odom -->
+  <node pkg="slam_karto" type="slam_karto" name="slam_karto" output="screen" required="true">
+    <param name="odom_frame" value="odom" />
+    <param name="map_frame" value="map" />
+    <param name="base_frame" value="base_link" />
+    <param name="scan_topic" value="/scan" />
+    <remap from="scan" to="/scan" />
+    <!-- 激光有效距离门限：X2L 量程内取 10.0，超出视为无效 -->
+    <param name="range_threshold" value="10.0" />
+    <param name="use_scan_matching" value="true" />
+    <!-- 运动/角度门限：移动 0.1m 或转 0.1rad 才更新一次图，降低无谓计算 -->
+    <param name="motion_threshold" value="0.1" />
+    <param name="angle_threshold" value="0.1" />
+  </node>
+
+  <!-- 3. move_base：TEB 局部规划 + NavfnROS 全局规划(allow_unknown=true)，探索专用代价地图 -->
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <!-- v10.3：速度发 /cmd_vel_explore，经安全闸三通道仲裁后到 /cmd_vel -->
+    <remap from="cmd_vel" to="/cmd_vel_explore" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_explore.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <!-- v10.2 #39: 建图用贴边 TEB（穿 0.40~0.68m 窄门）；导航 bridge_nav 仍用保守 teb_local_planner_params.yaml -->
+    <rosparam file="$(find limo_home_guard)/config/teb_local_planner_explore.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+  </node>
+
+  <!-- 4. 前沿探索器 v10（与 cartographer 版参数一致） -->
+  <node pkg="limo_home_guard" type="frontier_explorer_v10.py" name="frontier_explorer" output="screen">
+    <param name="init_scan" value="true" />
+    <param name="cmd_vel_topic" value="/cmd_vel_explore" />
+    <param name="escape_back" value="false" />
+    <param name="max_linear" value="0.2" />
+    <param name="max_angular" value="0.4" />
+    <param name="goal_tolerance" value="0.3" />
+    <param name="map_update_interval" value="2.0" />
+    <param name="visited_radius" value="0.8" />
+    <param name="frontier_min_size" value="5" />
+    <param name="reachability_check" value="true" />
+    <param name="cooldown_base" value="45.0" />
+    <param name="cooldown_max" value="300.0" />
+    <param name="cooldown_radius" value="1.2" />
+    <param name="w_info_gain" value="1.0" />
+    <param name="w_path_cost" value="0.8" />
+    <param name="w_novelty" value="1.5" />
+    <param name="goal_timeout_max" value="120.0" />
+    <param name="complete_no_frontier_time" value="60.0" />
+    <param name="min_explore_time" value="90.0" />
+    <param name="max_explore_time" value="1200.0" />
+    <param name="map_frame" value="map" />
+    <param name="base_frame" value="base_link" />
+  </node>
+
+  <!-- 5. 语义建图（含 v10 origin_offset） -->
+  <node pkg="limo_home_guard" type="semantic_mapper.py" name="semantic_mapper" output="screen">
+    <param name="slam_type" value="karto" />
+    <param name="max_capture_age_sec" value="1.5" />
+    <param name="max_scan_age_sec" value="0.6" />
+    <param name="camera_hfov" value="70.0" />
+    <param name="min_confidence" value="0.5" />
+    <param name="min_persist_obs" value="2" />
+    <param name="merge_dist" value="0.8" />
+    <!-- 单次高置信可保留 candidate，不能绕过多次验证成为 verified。 -->
+    <param name="single_obs_static_conf" value="0.55" />
+    <param name="merge_loc_margin" value="0.25" />
+    <param name="consolidate_enabled" value="true" />
+    <param name="consolidate_dist" value="2.5" />
+    <param name="consolidate_use_object_size" value="true" />
+    <param name="fresh_start" value="true" />
+    <param name="origin_offset_enabled" value="true" />
+    <param name="save_path" value="$(find limo_home_guard)/maps/semantic_map.json" />
+  </node>
+
+  <!-- 6. 探索完成自动存图 -->
+  <node pkg="limo_home_guard" type="explore_monitor.py" name="explore_monitor" output="screen">
+    <param name="save_path" value="$(find limo_home_guard)/maps/home_map" />
+    <param name="save_timeout" value="30.0" />
+  </node>
+
+</launch>

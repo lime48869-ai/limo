@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Stationary localization cross-check using occupied-cell endpoint distances.
+
+Inspired by ROS AMCL's likelihood field. This is an eligibility check, NOT a
+pose estimator. AMCL estimates pose; live costmaps still enforce clearance.
+Unknown/out-of-map returns count as disagreement; max-range returns carry no
+endpoint evidence. A minority of moving objects may disagree with the map.
+"""
+import math
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+from cruise_planner import CruisePlanner
+
+
+class ScanAlignment(object):
+    def __init__(self):
+        self.grid = None
+        self.field = None
+
+    def check(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60):
+        w, h, res, ox, oy, data = grid
+        if (w <= 0 or h <= 0 or w*h > 2000000 or len(data) != w*h
+                or not all(math.isfinite(v) for v in (res, ox, oy, tolerance, min_fraction))
+                or not .01 <= res <= 1. or not 0 < tolerance <= .5
+                or not .5 <= min_fraction <= 1.):
+            return False, 'invalid map or alignment parameters'
+        if grid is not self.grid:
+            cells = np.asarray(data).reshape(h, w)
+            if (not np.all(np.isfinite(cells)) or np.any((cells < -1) | (cells > 100))
+                    or not np.any(cells >= 65)):
+                return False, 'map has no occupied-cell evidence'
+            self.field = distance_transform_edt(cells < 65) * res
+            self.grid = grid
+        values = tuple(float(pose[k]) for k in ('x', 'y', 'yaw')) + tuple(laser_pose)
+        if not all(math.isfinite(v) for v in values):
+            return False, 'invalid pose'
+        rx, ry, yaw, lx, ly, la = values
+        bx, by = math.floor((rx-ox)/res), math.floor((ry-oy)/res)
+        if not (0 <= bx < w and 0 <= by < h and 0 <= data[by*w+bx] <= 25):
+            return False, 'estimated robot centre outside known free space'
+        # A free centre and matching endpoints can still place the chassis
+        # inside a wall/unknown cell. Reject that hypothesis before accepting
+        # localization; use the same body model as object approach planning.
+        cells = np.asarray(data).reshape(h, w)
+        if not CruisePlanner.footprint_clear((cells >= 0) & (cells <= 25),
+                                            res, ox, oy, rx, ry, yaw):
+            return False, ('estimated robot footprint overlaps occupied/unknown map cells '
+                           'at (%.3f,%.3f,%.3f); retry localization' % (rx, ry, yaw))
+        if (not all(math.isfinite(v) for v in (scan.angle_min, scan.angle_increment,
+                                                scan.range_min, scan.range_max))
+                or scan.angle_increment <= 0 or scan.range_max <= scan.range_min):
+            return False, 'invalid scan geometry'
+        sx = rx + math.cos(yaw)*lx - math.sin(yaw)*ly
+        sy = ry + math.sin(yaw)*lx + math.cos(yaw)*ly
+        checked = matched = 0
+        angles = []
+        # Select valid returns first: uniform subsampling of an X2L scan full of
+        # invalid bins can otherwise accidentally discard nearly every return.
+        indices = [i for i, r in enumerate(scan.ranges)
+                   if r is not None and math.isfinite(r)
+                   and scan.range_min < r < min(scan.range_max, 8.)-.001]
+        if len(indices) > 180:
+            indices = [indices[int(i)] for i in np.linspace(0, len(indices)-1, 180)]
+        for i in indices:
+            a = scan.angle_min + i*scan.angle_increment
+            r = scan.ranges[i]
+            gx = math.floor((sx+r*math.cos(yaw+la+a)-ox)/res)
+            gy = math.floor((sy+r*math.sin(yaw+la+a)-oy)/res)
+            checked += 1
+            angles.append(a)
+            if (0 <= gx < w and 0 <= gy < h and data[gy*w+gx] >= 0
+                    and self.field[gy, gx] <= tolerance):
+                matched += 1
+        if checked < 20 or max(angles, default=0)-min(angles, default=0) < math.radians(45):
+            return False, 'insufficient angular/endpoint evidence (%d returns)' % checked
+        fraction = matched/float(checked)
+        return fraction >= min_fraction, (
+            'endpoint match %.0f%% (%d/%d, distance <= %.2fm, required %.0f%%)'
+            % (fraction*100, matched, checked, tolerance, min_fraction*100))

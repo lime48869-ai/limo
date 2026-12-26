@@ -1,0 +1,92 @@
+# ============================================================================
+# teb_local_planner_params.yaml   limo_home_guard v10.0
+# 松灵 LIMO 差速小车的 TEB 局部规划器参数（替代旧 DWA）。
+# 平台：Jetson Nano 4GB（与视觉检测同跑，故优化迭代/同伦规划均做降配）。
+# 安全硬约束：线速度上限 0.2m/s；差速强前进偏好，实际禁倒车由 cmd_vel_safety_gate 硬裁剪；
+#             避障距离 >=0.2m（min_obstacle_dist=0.2）。
+# ============================================================================
+TebLocalPlannerROS:
+
+  # ---- 坐标系与话题 ----
+  odom_topic: odom
+  map_frame: map
+
+  # ---- 轨迹(时间弹性带) ----
+  # 【Nano降配】轨迹点自动随时间重采样，省得固定点数爆算
+  teb_autosize: true
+  # 相邻轨迹点时间间隔(秒)；0.05m 分辨率、0.2m/s 下取 0.3 较稳
+  dt_ref: 0.3
+  dt_hysteresis: 0.1
+  # 轨迹允许的最短/最长时间间隔
+  min_samples: 3
+  max_samples: 500
+
+  # ---- 机器人外形(多边形 footprint，与代价地图三处必须一致) ----
+  # v10.2：车宽按实测上界 0.25m（半宽 0.125）取，略保守防刮；纵向 ±0.16m。
+  footprint_model:
+    type: "polygon"
+    vertices: [[0.16, 0.125], [0.16, -0.125], [-0.16, -0.125], [-0.16, 0.125]]
+
+  # ---- 障碍物代价 ----
+  # 避障最小距离：贴障不小于 0.2m（安全红线）
+  min_obstacle_dist: 0.2
+  # 障碍膨胀缓冲带(应大于 min_obstacle_dist 才生效)：适中取 0.4
+  inflation_dist: 0.4
+  # 动态障碍预测膨胀距离（本场景几乎无动态障碍，与静态一致即可）
+  dynamic_obstacle_inflation_dist: 0.4
+  # 是否包含代价地图中已膨胀的障碍
+  include_costmap_obstacles: true
+  costmap_obstacles_behind_robot_dist: 1.0
+  # 用代价地图三层成本而非只看二值障碍，绕行更顺滑
+  costmap_converter_plugin: "costmap_converter::CostmapToPolygonsDBSMCCH"
+  costmap_converter_spin_thread: true
+
+  # ---- 运动学：强前进偏好差速（实际禁倒车由 cmd_vel_safety_gate 硬保证） ----
+  # 最大线速度(前向)：0.2m/s（安全红线，safety_gate 也会硬裁剪到此值）
+  max_vel_x: 0.2
+  # 最小线速度：0.0
+  min_vel_x: 0.0
+  # v10.2：max_vel_x_backwards 不能设 0.0（TEB 官方文档明确这是未定义行为，会产生
+  #   异常轨迹/告警）。给一个很小的数值可行值 0.11 让优化器数值合法，但：
+  #   ① weight_kinematics_forward_drive=1000 强惩罚后退；② allow_init_with_backwards_motion=false；
+  #   ③ 最关键——cmd_vel_safety_gate 节点把任何负线速度硬裁成 0，底盘物理上绝不后退。
+  max_vel_x_backwards: 0.11
+  # 不允许以倒车动作初始化轨迹（起步必须朝前）
+  allow_init_with_backwards_motion: false
+  # 后退/转向惩罚的平滑阈值（小值，配合强前进权重）
+  penalty_epsilon: 0.01
+  # 最大/最小角速度
+  max_vel_theta: 0.6
+  # 注：TEB 无独立 min_vel_theta 参数(角速度下限由 acc_lim_theta 与优化权重隐式控制)，
+  #     此处不另设；旧 DWA 的 min_vel_theta=0.2 不再适用。
+  # 加速度限制
+  acc_lim_x: 0.35
+  acc_lim_theta: 0.8
+  # 差速无横向速度
+
+  # ---- 目标容差 ----
+  xy_goal_tolerance: 0.1
+  yaw_goal_tolerance: 0.2
+  # 是否在 xy 到达后锁定朝向目标(本场景到点即停，不锁)
+  free_goal_vel: false
+
+  # ---- 优化器(【Nano降配】保守迭代，省 CPU) ----
+  # 内/外迭代次数：3/3（默认常 5/4，Nano 上收紧以留核给检测）
+  no_inner_iterations: 3
+  no_outer_iterations: 3
+  # v10.2：强前进驱动权重 1.0→1000，让优化器几乎不选后退轨迹（最终仍由 safety_gate 硬裁）
+  weight_kinematics_forward_drive: 1000.0
+  # 障碍物代价权重
+  weight_obstacle: 50.0
+  weight_inflation: 0.1
+  weight_kinematics_nh: 1000.0
+
+  # ---- 同伦类多路径规划：【Nano降配】关闭，省一大块 CPU ----
+  # 开启后会并行搜多条绕行候选，Nano 4GB 吃不消，家居窄道单条最优已足够
+  enable_homotopy_class_planning: false
+  enable_multithreading: false
+  max_number_classes: 1
+
+  # ---- 可视化(关，省带宽/CPU) ----
+  publish_feedback: false
+  visualize: false

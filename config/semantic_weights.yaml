@@ -1,0 +1,69 @@
+# ============================================================
+# 语义权重配置（创新点1：语义加权前沿探索）
+# 每个类别的 weight 表示该区域对健康监护的重要程度
+# weight 越高，探索时该区域附近的前沿优先级越高
+# ============================================================
+
+# 前沿选择代价函数参数
+# cost = alpha * distance + beta * (1 / semantic_weight) + gamma * (1 / information_gain)
+frontier_cost:
+  alpha: 0.5      # 距离权重
+  beta: 0.3       # 语义权重系数
+  gamma: 0.2      # 信息增益系数
+
+# 语义类别权重（健康风险相关）
+semantic_weights:
+  # 高风险区域（优先探索、高频巡检）
+  bed: 10.0            # 床（卧室，摔倒高发）
+  toilet: 10.0         # 马桶（卫生间，摔倒高发）
+  sink: 8.0            # 洗手池（卫生间）
+  stove: 9.0           # 灶台（厨房，火灾风险）
+  oven: 9.0            # 烤箱（火灾风险）
+  microwave: 7.0       # 微波炉
+  refrigerator: 6.0    # 冰箱
+  washing_machine: 5.0 # 洗衣机（漏水风险）
+  water_heater: 6.0    # 热水器（漏水风险）
+  stairs: 10.0         # 楼梯（摔倒高发）
+  bathtub: 8.0         # 浴缸（摔倒高发）
+
+  # 中风险区域
+  sofa: 4.0            # 沙发
+  chair: 3.0           # 椅子（可移动，半静态）
+  table: 3.0           # 桌子
+  dining_table: 4.0    # 餐桌
+  desk: 3.0            # 书桌
+  tv: 3.0              # 电视
+  cabinet: 2.0         # 柜子
+  door: 5.0            # 门（通道关键节点）
+  window: 3.0          # 窗户
+
+  # 低风险区域
+  plant: 1.0           # 植物
+  bookshelf: 1.0       # 书架
+  clock: 0.5           # 时钟
+  mirror: 1.0          # 镜子
+  curtain: 0.5         # 窗帘
+
+  # 异常检测类别（检测到即告警，不影响探索权重）
+  fire: 0.0
+  smoke: 0.0
+  person_fallen: 0.0
+  water_pool: 0.0
+
+# 房间推断规则（根据检测到的物体推断房间类型）
+room_inference:
+  bedroom: [bed, wardrobe, desk]
+  bathroom: [toilet, sink, bathtub, washing_machine]
+  kitchen: [stove, oven, refrigerator, microwave, sink]
+  living_room: [sofa, tv, dining_table, cabinet]
+  balcony: [plant, washing_machine]
+
+# 房间级巡检频率系数（越高越频繁巡检）
+room_patrol_frequency:
+  bedroom: 3.0
+  bathroom: 3.0
+  kitchen: 2.5
+  living_room: 2.0
+  balcony: 1.0
+  corridor: 1.5
+  default: 1.0

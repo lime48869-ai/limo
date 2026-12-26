@@ -1,0 +1,80 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- 历史多层地图演示，非 APP 部署入口。已禁用旧自启动 TCP/app_bridge：
+       当前桥会自行拉起子栈，与本入口不兼容；不得共用 8889 或与 00_bridge 同时运行。 -->
+  <arg name="map_file" default="$(find limo_home_guard)/maps/home_map.yaml" />
+  <arg name="mode" default="patrol" />
+  <arg name="model_path" default="$(find limo_home_guard)/models/fire/best.pt" />
+  <include file="$(find limo_bringup)/launch/limo_start.launch">
+    <arg name="pub_odom_tf" value="false" />
+  </include>
+  <node pkg="limo_home_guard" type="cmd_vel_safety_gate.py" name="cmd_vel_safety_gate" output="screen" required="true">
+    <param name="require_entry_policy" value="true" />
+    <param name="max_linear" value="0.2" />
+    <param name="manual_back" value="0.15" />
+    <param name="auto_back" value="0.0" />
+    <param name="emergency_back" value="0.0" />
+    <param name="require_safety_health" value="true" />
+    <param name="ttl" value="0.3" />
+    <param name="output_topic" value="/cmd_vel" />
+  </node>
+  <node pkg="limo_home_guard" type="laser_safety_stop.py" name="laser_safety_stop" output="screen" required="true">
+    <param name="normal_stop_dist" value="0.20" />
+    <param name="narrow_stop_dist" value="0.12" />
+    <param name="spin_stop_dist" value="0.12" />
+    <param name="scan_timeout" value="0.6" />
+    <param name="escape_back" value="false" />
+    <param name="stamp_max_age" value="0.6" />
+  </node>
+  <group if="$(eval arg('mode') == 'patrol')">
+    <node name="map_server" pkg="map_server" type="map_server" args="$(arg map_file)" />
+    <node pkg="amcl" type="amcl" name="amcl" output="screen">
+      <param name="use_map_topic" value="true" />
+      <param name="min_particles" value="500" />
+      <param name="max_particles" value="3000" />
+      <param name="odom_model_type" value="diff" />
+      <param name="laser_model_type" value="likelihood_field" />
+      <param name="update_min_d" value="0.2" />
+      <param name="update_min_a" value="0.5" />
+    </node>
+  </group>
+  <group if="$(eval arg('mode') == 'explore')">
+    <include file="$(find limo_bringup)/launch/limo_gmapping.launch" />
+  </group>
+  <node pkg="move_base" type="move_base" name="move_base" output="screen">
+    <remap from="cmd_vel" to="$(eval '/cmd_vel_explore' if arg('mode') == 'explore' else '/cmd_vel_nav')" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/costmap_common_params.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find limo_home_guard)/config/global_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/local_costmap_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/dwa_local_planner_params.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/move_base_params.yaml" command="load" />
+  </node>
+  <node pkg="limo_home_guard" type="multi_layer_map.py" name="multi_layer_map" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/map_layers.yaml" command="load" />
+  </node>
+  <node pkg="limo_home_guard" type="semantic_labeler.py" name="semantic_labeler" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/semantic_weights.yaml" command="load" />
+  </node>
+  <node pkg="limo_home_guard" type="dynamic_patrol_planner.py" name="patrol_planner" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/patrol.yaml" command="load" />
+    <rosparam file="$(find limo_home_guard)/config/semantic_weights.yaml" command="load" />
+  </node>
+  <node pkg="limo_home_guard" type="patrol_state_machine.py" name="patrol_state_machine" output="screen">
+    <rosparam file="$(find limo_home_guard)/config/patrol.yaml" command="load" />
+    <remap from="/cmd_vel" to="/cmd_vel_manual" />
+    <param name="patrol/linear_speed" value="0.2" />
+  </node>
+  <node pkg="limo_home_guard" type="detection_server.py" name="detection_server" output="screen">
+    <param name="model_set" value="$(eval 'mapping' if arg('mode') == 'explore' else 'patrol')" />
+    <param name="model_coco" value="$(find limo_home_guard)/models/coco/yolov8n.pt" />
+    <param name="model_fire" value="$(arg model_path)" />
+    <param name="model_fall" value="$(find limo_home_guard)/models/fall/yolov8n-pose.pt" />
+    <param name="max_capture_age_sec" value="1.5" />
+    <param name="camera_index" value="0" />
+    <param name="detect_interval" value="10" />
+    <param name="jpeg_quality" value="50" />
+    <param name="enable_alert_pub" value="true" />
+  </node>
+  <node name="rviz" pkg="rviz" type="rviz" required="false" />
+</launch>

@@ -1,0 +1,79 @@
+# ============================================================
+# 巡检参数配置
+# ============================================================
+
+# 巡检模式
+patrol:
+  # 巡检速度（米/秒），LIMO 最大 1m/s，室内建议慢速
+  linear_speed: 0.3
+  # 转向速度（弧度/秒）
+  angular_speed: 0.5
+  # 航点到达容差（米）
+  waypoint_tolerance: 0.3
+  # 航点到达角度容差（弧度）
+  yaw_tolerance: 0.3
+  # 每个航点停留时间（秒），用于检测扫描
+  dwell_time: 3.0
+  # 巡检循环次数，0=无限循环
+  max_cycles: 0
+  # 两轮巡检之间的休息时间（秒）
+  rest_interval: 60.0
+
+# 低电量返航
+battery:
+  # 低电量电压阈值（V），电池标称11.1V，放电截至8.25V
+  low_voltage_threshold: 9.5
+  # 严重低电量阈值（立即停止并告警）
+  critical_voltage_threshold: 8.8
+  # 返航点坐标（地图坐标系，通常是充电位置）
+  return_position:
+    x: 0.0
+    y: 0.0
+    z: 0.0
+  # 返航时是否继续检测（建议true，返航途中也能发现异常）
+  detect_during_return: true
+
+# 远程接管
+remote_control:
+  # 接管超时（秒），超过此时间无指令自动恢复巡检
+  timeout: 120.0
+  # 接管结束后是否自动恢复巡检
+  auto_resume_patrol: true
+  # 恢复巡检时：回到最近航点(true) 或 从当前位置继续(false)
+  resume_from_nearest_waypoint: true
+
+# 动态避障与路线恢复
+obstacle_evasion:
+  # 局部规划器（dwa 或 teb）
+  local_planner: dwa
+  # 障碍物等待时间（秒），超过则尝试绕行
+  wait_timeout: 5.0
+  # 绕行后回到原路线的最大偏离距离（米）
+  max_deviation_distance: 2.0
+  # 绕行失败重试次数
+  max_retries: 3
+  # 完全无法通过时的行为：wait(等待) / replan(全局重规划) / alert(告警)
+  on_failure: replan
+
+# 巡检路线生成
+route_generation:
+  # 方法：tsp（加权TSP）/ coverage（全覆盖蛇形）/ waypoints（手动航点）
+  method: tsp
+  # TSP 权重：距离权重 vs 语义重要性权重
+  tsp_distance_weight: 0.4
+  tsp_semantic_weight: 0.6
+  # 全覆盖路径的行间距（米）
+  coverage_row_spacing: 0.5
+  # 手动航点文件路径（相对于 maps 目录）
+  waypoints_file: patrol_waypoints.yaml
+
+# 安全
+safety:
+  # 最大前进速度（米/秒）
+  max_linear_vel: 0.5
+  # 最大旋转速度（弧度/秒）
+  max_angular_vel: 1.0
+  # 紧急停止距离（米），雷达检测到更近障碍物立即停止
+  emergency_stop_distance: 0.15
+  # 悬崖检测（如果有深度相机朝下），暂不启用
+  cliff_detection_enabled: false

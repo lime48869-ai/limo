@@ -1,0 +1,14 @@
+/versions/
+/logs/*
+!/logs/.gitkeep
+/maps/*
+!/maps/.gitkeep
+/tests/fixtures/
+*.pt
+*.weights
+*.bag
+*.log
+*.npz
+__pycache__/
+*.pyc
+.env*

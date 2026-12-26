@@ -1,0 +1,75 @@
+# ============================================================================
+# teb_local_planner_explore.yaml   limo_home_guard v10.2 #39  建图/探索专用 TEB
+# 与导航期 teb_local_planner_params.yaml 的唯一区别：建图阶段要穿过 0.40~0.68m 的
+# 窄门/小房间口，故收紧贴障期望距离与膨胀缓冲；导航阶段（到冰箱等大件、停在开阔处）
+# 仍加载保守的 teb_local_planner_params.yaml，安全距离不降低。
+#
+# 口径自洽（车宽 0.25，半宽 0.125）：
+#   净宽 0.40m 门：每侧余量 0.075m < min_obstacle_dist 0.10 → TEB 不穿越，
+#                  与 frontier 腐蚀可达性（<0.40m 判不可达、诚实跳过）一致；
+#   净宽 0.50m 门：每侧余量 0.125m > 0.10 → 可贴边慢行通过；
+#   净宽 0.68m 门：每侧余量 0.215m → 正常通过。
+# 硬碰撞仍由 footprint 多边形判定；全程线速度上限 0.2m/s（safety_gate 硬裁剪）。
+# 平台：Jetson Nano 4GB，迭代/同伦规划均降配。
+# ============================================================================
+TebLocalPlannerROS:
+
+  # ---- 坐标系与话题 ----
+  odom_topic: odom
+  map_frame: map
+
+  # ---- 轨迹(时间弹性带) ----
+  teb_autosize: true
+  dt_ref: 0.3
+  dt_hysteresis: 0.1
+  min_samples: 3
+  max_samples: 500
+
+  # ---- 机器人外形(多边形 footprint，与代价地图三处必须一致) ----
+  footprint_model:
+    type: "polygon"
+    vertices: [[0.16, 0.125], [0.16, -0.125], [-0.16, -0.125], [-0.16, 0.125]]
+
+  # ---- 障碍物代价（建图专用：贴边以穿越窄门）----
+  # v10.2 #39：建图期贴障最小期望距离 0.2→0.10（仅探索穿门用，导航仍为 0.2）
+  min_obstacle_dist: 0.10
+  # 障碍膨胀缓冲带（须 > min_obstacle_dist）：与 explore costmap inflation 0.18 对齐
+  inflation_dist: 0.18
+  dynamic_obstacle_inflation_dist: 0.18
+  include_costmap_obstacles: true
+  costmap_obstacles_behind_robot_dist: 1.0
+  costmap_converter_plugin: "costmap_converter::CostmapToPolygonsDBSMCCH"
+  costmap_converter_spin_thread: true
+
+  # ---- 运动学：强前进偏好差速（实际禁倒车由 cmd_vel_safety_gate 硬保证） ----
+  max_vel_x: 0.2
+  min_vel_x: 0.0
+  # 给数值合法的小后退速度，但强前进权重 + allow_init_backwards=false + safety_gate 硬裁，物理上不后退
+  max_vel_x_backwards: 0.11
+  allow_init_with_backwards_motion: false
+  penalty_epsilon: 0.01
+  max_vel_theta: 0.6
+  acc_lim_x: 0.35
+  acc_lim_theta: 0.8
+
+  # ---- 目标容差 ----
+  xy_goal_tolerance: 0.1
+  yaw_goal_tolerance: 0.2
+  free_goal_vel: false
+
+  # ---- 优化器(【Nano降配】保守迭代，省 CPU) ----
+  no_inner_iterations: 3
+  no_outer_iterations: 3
+  weight_kinematics_forward_drive: 1000.0
+  weight_obstacle: 50.0
+  weight_inflation: 0.1
+  weight_kinematics_nh: 1000.0
+
+  # ---- 同伦类多路径规划：【Nano降配】关闭 ----
+  enable_homotopy_class_planning: false
+  enable_multithreading: false
+  max_number_classes: 1
+
+  # ---- 可视化(关，省带宽/CPU) ----
+  publish_feedback: false
+  visualize: false
