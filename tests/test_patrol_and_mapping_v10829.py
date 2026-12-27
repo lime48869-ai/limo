@@ -229,6 +229,19 @@ class PatrolAndMappingV10829Tests(unittest.TestCase):
         self.assertTrue(n._wait_patrol_pose_and_health(time.monotonic() + 5.0, max_wait=1.0))
         self.assertGreaterEqual(calls['nomotion'], 1)
 
+        # AMCL transform_tolerance=1.0s + minor jitter (+1.05s) must stay valid in _compose_map_base
+        now_m = time.monotonic()
+        n._ros_seconds = lambda: 100.0
+        n._tf_cache = {
+            'odom': {'parent': 'map', 't': (0.0, 0.0, 0.0), 'q': (0.0, 0.0, 0.0, 1.0),
+                     'stamp': 101.05, 'received': now_m, 'static': False},
+            'base_link': {'parent': 'odom', 't': (1.0, 2.0, 0.0), 'q': (0.0, 0.0, 0.0, 1.0),
+                          'stamp': 100.0, 'received': now_m, 'static': False},
+        }
+        self.assertIsNotNone(n._compose_map_base())
+        n._tf_cache['odom']['stamp'] = 102.0
+        self.assertIsNone(n._compose_map_base())
+
         # Guaranteed TCP 8888 pending danger snapshot survival across subsequent clean frames
         srv = det_mod.DetectionServer.__new__(det_mod.DetectionServer)
         srv.detection_lock = __import__('threading').Lock()

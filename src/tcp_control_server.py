@@ -1558,10 +1558,20 @@ class TcpControlServer(object):
             if self._nav_blocked.is_set():
                 self.move_base_client.cancel_goal()
                 return False, "BLOCKED"
-            if not self._pose_fresh() or not self._health_ok():
+            if not self._health_ok():
                 self.move_base_client.cancel_goal()
                 self.cmd_vel_pub.publish(Twist())
+                rospy.logwarn('[导航10832] 激光安全健康失效，取消目标: %s', self._health_failure_reason())
                 return False, '定位或激光健康失效，已取消目标'
+            if not self._pose_fresh():
+                # Guard against 1-tick AMCL TF/covariance jitter while laser health is OK
+                self._wait_cancel(0.25)
+                if not self._pose_fresh() or not self._health_ok():
+                    self.move_base_client.cancel_goal()
+                    self.cmd_vel_pub.publish(Twist())
+                    rospy.logwarn('[导航10832] 定位失效，取消目标: %s cov=%s',
+                                  self._localization_diagnostic(), self.pose_cov)
+                    return False, '定位或激光健康失效，已取消目标'
             if progress.stalled(tuple(self.robot_pose[k] for k in ('x','y','yaw')), time.monotonic()):
                 self.move_base_client.cancel_goal()
                 return False, '连续20秒无实际运动，转入恢复重规划'
@@ -2183,7 +2193,7 @@ class TcpControlServer(object):
                 return None
             stamp = edge.get('stamp', 0.)
             if (not math.isfinite(stamp) or stamp <= 0. or
-                    not -1. <= self._ros_seconds()-stamp <= max_age):
+                    not -1.25 <= self._ros_seconds()-stamp <= max_age):
                 return None
         yaw = self._quat_to_yaw(mo['q'])
         tx, ty = mo['t'][0], mo['t'][1]
@@ -4824,7 +4834,10 @@ class TcpControlServer(object):
                 break
             if time.monotonic() >= deadline:
                 break
-            if not self._pose_fresh() or not self._health_ok():
+            if not self._wait_patrol_pose_and_health(deadline, max_wait=2.5):
+                rospy.logerr('[巡航10832] 巡航中止诊断: health=%s pose_fresh=%s diag=%s cov=%s',
+                             self._health_ok(), self._pose_fresh(),
+                             self._localization_diagnostic(), self.pose_cov)
                 raise RuntimeError('巡航定位或激光健康失效，已停止')
             label = wp.get('label', '巡航点%d' % (idx + 1))
             self._push_json({
