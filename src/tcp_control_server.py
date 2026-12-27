@@ -4707,6 +4707,18 @@ class TcpControlServer(object):
             smap = reader() if reader is not None else None
             if not isinstance(smap, dict):
                 return out
+            meta = smap.get('_meta', {})
+            uses_origin = True
+            ref = None
+            if isinstance(meta, dict):
+                frame = meta.get('coordinate_frame')
+                if isinstance(frame, str):
+                    frame = frame.lstrip('/')
+                uses_origin = meta.get('origin_offset_enabled', frame != 'map')
+                if uses_origin and isinstance(meta.get('origin_offset'), dict):
+                    ref = meta['origin_offset']
+                elif not uses_origin:
+                    ref = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
             min_obs = max(1, int(getattr(self, 'patrol_min_obs', 2)))
             for k, val in smap.items():
                 if k.startswith('_'):
@@ -4724,11 +4736,36 @@ class TcpControlServer(object):
                     sx, sy = float(entry['x']), float(entry['y'])
                     if not (math.isfinite(sx) and math.isfinite(sy)):
                         continue
-                    mx, my = self._s_to_map(sx, sy)
+                    mx, my = self._semantic_to_map(sx, sy, ref)
+                    if not (math.isfinite(mx) and math.isfinite(my)):
+                        continue
                     out.append({'class': cls, 'x': mx, 'y': my, 'obs': obs_n})
-        except Exception:
-            pass
+            rospy.loginfo('[巡航10829] 语义锚点加载: %d 个 (%s)',
+                          len(out), sorted(set(a['class'] for a in out)))
+        except Exception as exc:
+            rospy.logwarn('[巡航10829] 语义锚点加载失败: %s', str(exc))
         return out
+
+    def _wait_patrol_pose_and_health(self, deadline, max_wait=2.5):
+        """Confirm fresh localization & laser health, giving AMCL a brief
+        nomotion settle after in-place panoramic scans before aborting patrol."""
+        if self._pose_fresh() and self._health_ok():
+            return True
+        settle_end = min(deadline, time.monotonic() + float(max_wait))
+        nomotion_tried = False
+        while time.monotonic() < settle_end and not self._cancelled():
+            pf = self._pose_fresh()
+            ho = self._health_ok()
+            if pf and ho:
+                return True
+            if (not nomotion_tried) and (not pf) and ho:
+                nomotion_tried = True
+                try:
+                    self._request_nomotion_update(times=2)
+                except Exception:
+                    pass
+            self._wait_cancel(0.15)
+        return bool(self._pose_fresh() and self._health_ok())
 
     def _risk_patrol_points(self):
         """v10.8.29: Risk-aware visibility set-cover + 2-opt TSP autonomous patrol.
@@ -4743,7 +4780,7 @@ class TcpControlServer(object):
         if not math.isfinite(budget) or budget <= 0:
             raise ValueError('cruise_max_seconds 必须为有限正数')
         deadline = time.monotonic() + min(budget, 1800.0)
-        if not self._pose_fresh() or not self._health_ok():
+        if not self._wait_patrol_pose_and_health(deadline, max_wait=2.5):
             raise RuntimeError('巡航定位或激光健康失效，已停止')
         with self._grid_lock:
             grid = self._latest_grid

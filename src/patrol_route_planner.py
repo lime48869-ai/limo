@@ -66,7 +66,7 @@ class PatrolRoutePlanner(object):
 
     def __init__(self, radius=0.18, vis_range_m=2.6, target_coverage=0.90,
                  max_points=12, min_spacing_m=1.15, candidate_stride_m=0.55,
-                 num_rays=24, spin_clearance_m=0.28):
+                 num_rays=24, spin_clearance_m=0.30):
         if not all(math.isfinite(v) and v > 0 for v in (
                 radius, vis_range_m, target_coverage, min_spacing_m,
                 candidate_stride_m, spin_clearance_m)):
@@ -306,6 +306,12 @@ class PatrolRoutePlanner(object):
 
         if not candidates:
             return [], {}, '无满足车体净空的候选巡检观测点'
+
+        # Prefer open vantage points with full 360-degree spin clearance so
+        # navigation never wedges into tight chair-leg alcoves when open space exists.
+        spin_safe_cands = [c for c in candidates if c['spin_safe']]
+        if len(spin_safe_cands) >= min(3, self.max_points):
+            candidates = spin_safe_cands
 
         # Weighted greedy visibility set cover
         covered = set()

@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -192,11 +193,11 @@ class PatrolAndMappingV10829Tests(unittest.TestCase):
         n.patrol_dwell = 0.0
         n.patrol_route_max_points = 5
         n._read_semantic_map = lambda: {
-            '_meta': {'projection_version': 'v10.7.0'},
+            '_meta': {'projection_version': 'v10.7.0', 'origin_offset_enabled': False, 'coordinate_frame': 'map'},
             'refrigerator': [{'x': 5.2, 'y': 3.0, 'obs_count': 8, 'verified': True}],
             'couch': [{'x': 1.2, 'y': 2.5, 'obs_count': 4, 'verified': False}],
         }
-        n._s_to_map = lambda x, y: (x, y)
+        # Exercise real _semantic_to_map (no fake mock!)
         anchors = n._collect_semantic_anchors_map()
         self.assertEqual(len(anchors), 2)
         self.assertEqual(set(a['class'] for a in anchors), {'refrigerator', 'couch'})
@@ -214,6 +215,33 @@ class PatrolAndMappingV10829Tests(unittest.TestCase):
         self.assertIn('scanning', states)
         self.assertEqual(states[-1], 'completed')
         self.assertGreaterEqual(msgs[-1]['reached'], 2)
+        # Verify real Chinese semantic zone labels were generated
+        nav_targets = [m.get('target', '') for m in msgs if m.get('state') == 'navigating']
+        self.assertTrue(any('厨房冰箱区' in t or '客厅沙发区' in t for t in nav_targets), nav_targets)
+
+        # Transient post-spin _pose_fresh=False must recover via _request_nomotion_update
+        calls = {'n': 0, 'nomotion': 0}
+        def _flaky_pose():
+            calls['n'] += 1
+            return calls['n'] >= 3
+        n._pose_fresh = _flaky_pose
+        n._request_nomotion_update = lambda times=2: calls.__setitem__('nomotion', calls['nomotion'] + 1)
+        self.assertTrue(n._wait_patrol_pose_and_health(time.monotonic() + 5.0, max_wait=1.0))
+        self.assertGreaterEqual(calls['nomotion'], 1)
+
+        # Guaranteed TCP 8888 pending danger snapshot survival across subsequent clean frames
+        srv = det_mod.DetectionServer.__new__(det_mod.DetectionServer)
+        srv.detection_lock = __import__('threading').Lock()
+        srv._pending_danger_snapshot = (
+            np.zeros((16, 16, 3), dtype=np.uint8),
+            [{'label': 'fire', 'confidence': 0.81, 'danger': True, 'bbox': [1, 1, 10, 10]}],
+            {'frame_id': 42, 'capture_stamp': 10.0, 'received_mono': 1.0,
+             'capture_epoch': 1, 'model_generation': 1, 'publisher_session': 's1'},
+        )
+        popped = srv._pop_pending_danger_snapshot()
+        self.assertIsNotNone(popped)
+        self.assertTrue(popped[1][0]['danger'])
+        self.assertIsNone(srv._pop_pending_danger_snapshot())
 
         # Enriched alert callback compatibility with Flutter App
         msgs.clear()

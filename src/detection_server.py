@@ -309,6 +309,7 @@ class DetectionServer(object):
         self.latest_annotated = None
         self.latest_metadata = None
         self.last_detect_time = 0
+        self._pending_danger_snapshot = None
         self._yolo_cls = None
         self.models = []  # [(kind, engine, conf)]
         # 模型集热切换：常驻桥在建图(mapping)/巡检(patrol)切换时发布；latch 保证后启动也能收到
@@ -773,6 +774,9 @@ class DetectionServer(object):
             self.latest_annotated = annotated
             self.latest_metadata = dict(meta)
             self.last_detect_time = time.time()
+            if any(d.get('danger') for d in detections):
+                self._pending_danger_snapshot = (
+                    annotated.copy(), copy.deepcopy(detections), dict(meta))
             try:
                 self.detection_pub.publish(String(data=json.dumps(data, ensure_ascii=False)))
                 rospy.loginfo_throttle(10, '[检测10810] 发布 frame=%s age=%.3f labels=%s',
@@ -946,12 +950,30 @@ class DetectionServer(object):
             self.alert_pub.publish(alert)
             rospy.logwarn("发布告警: %s (%.2f)", zh, det["confidence"])
 
+    def _pop_pending_danger_snapshot(self):
+        """Atomically pop the latest confirmed-danger frame so TCP 8888 never
+        loses hazard evidence if a subsequent clean frame arrives first."""
+        with self.detection_lock:
+            snap = getattr(self, '_pending_danger_snapshot', None)
+            if snap is None:
+                return None
+            self._pending_danger_snapshot = None
+            return snap
+
+    @staticmethod
+    def _configure_stream_socket(sock):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock.settimeout(3.0)
+        except Exception:
+            pass
+
     # ---------------- 8888 检测数据服务 ----------------
     def detect_server(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(('0.0.0.0', self.detect_port))
-        server.listen(1)
+        server.listen(5)
         server.settimeout(1.0)
         rospy.loginfo("检测数据服务端启动 %d", self.detect_port)
         while self.running and not rospy.is_shutdown():
@@ -962,10 +984,13 @@ class DetectionServer(object):
             except Exception as e:
                 rospy.logerr("检测服务端 accept 失败: %s", str(e))
                 break
+            self._configure_stream_socket(client)
             rospy.loginfo("检测客户端连接: %s", addr)
             try:
                 while self.running and not rospy.is_shutdown():
-                    snapshot = self._result_snapshot()
+                    danger_snap = self._pop_pending_danger_snapshot()
+                    from_pending = danger_snap is not None
+                    snapshot = danger_snap if from_pending else self._result_snapshot()
                     if snapshot is None:
                         time.sleep(0.05)
                         continue
@@ -984,21 +1009,25 @@ class DetectionServer(object):
                         continue
                     img_bytes = jpg.tobytes()
                     with self.detection_lock:
-                        if (meta['model_generation'] != self.model_generation or
-                                meta['capture_epoch'] != self._capture_epoch or
-                                self._capture_age(meta) > self.max_capture_age_sec):
-                            continue
+                        if not from_pending:
+                            if (meta['model_generation'] != self.model_generation or
+                                    meta['capture_epoch'] != self._capture_epoch or
+                                    self._capture_age(meta) > self.max_capture_age_sec):
+                                continue
                         data = self._json_result(annotated, detections, meta)
-                        if data['capture_age_sec'] > self.max_capture_age_sec:
+                        if (not from_pending) and data['capture_age_sec'] > self.max_capture_age_sec:
                             continue
-                        json_bytes = json.dumps(data, ensure_ascii=False).encode('utf-8')
+                        if not math.isfinite(float(data.get('capture_age_sec', 0.0))):
+                            data['capture_age_sec'] = 0.0
+                        json_bytes = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
                     client.sendall(struct.pack('!I', len(json_bytes)))
                     client.sendall(json_bytes)
                     client.sendall(struct.pack('!I', len(img_bytes)))
                     client.sendall(img_bytes)
                     ev = getattr(self, '_danger_push_event', None)
                     if ev is not None:
-                        ev.wait(0.5)
+                        if getattr(self, '_pending_danger_snapshot', None) is None:
+                            ev.wait(0.5)
                         ev.clear()
                     else:
                         time.sleep(0.5)
@@ -1015,7 +1044,7 @@ class DetectionServer(object):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(('0.0.0.0', self.video_port))
-        server.listen(1)
+        server.listen(5)
         server.settimeout(1.0)
         rospy.loginfo("视频流服务端启动 %d", self.video_port)
         interval = 1.0 / self.video_fps
@@ -1027,6 +1056,7 @@ class DetectionServer(object):
             except Exception as e:
                 rospy.logerr("视频服务端 accept 失败: %s", str(e))
                 break
+            self._configure_stream_socket(client)
             rospy.loginfo("视频客户端连接: %s", addr)
             try:
                 while self.running and not rospy.is_shutdown():
