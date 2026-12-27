@@ -1821,27 +1821,35 @@ class FrontierExplorerV10(object):
                         return False
                     pose = self._measured_wheel_pose()
                     if pose is None:
-                        rospy.logwarn_throttle(2., '[环视10825] %s 缺少新鲜 /odom，暂停', tag)
-                        return False
-                    yaw = pose[2]
-                    if previous is not None:
-                        delta = angle_delta(yaw, previous)
-                        if abs(delta) > .5:
-                            rospy.logwarn('[环视10825] %s 里程计航向跳变，中止本次环视', tag)
+                        self._stop_robot()
+                        rospy.logwarn_throttle(2., '[环视10825] %s 缺少新鲜 /odom，暂停等待', tag)
+                        if time.monotonic()-last_progress >= 2.:
+                            self._scan_partial_reason = '缺少新鲜 /odom 超时'
                             return False
-                        turned += delta if speed > 0 else -delta
-                    previous = yaw
-                    if turned >= goal-.001:
-                        rospy.loginfo('[环视10825] %s 实测完成 %.1f°', tag, math.degrees(turned))
-                        return True
-                    if turned-checkpoint >= .025:
-                        checkpoint, last_progress = turned, time.monotonic()
-                    if time.monotonic()-last_progress >= 2.:
-                        self._scan_partial_reason = '无正向转动进展'
-                        break
-                    t = Twist()
-                    t.angular.z = speed
-                    self.cmd_pub.publish(t)
+                        # Keep lock released during sleep via flag below
+                        need_wait = True
+                    else:
+                        need_wait = False
+                    if not need_wait:
+                        yaw = pose[2]
+                        if previous is not None:
+                            delta = angle_delta(yaw, previous)
+                            if abs(delta) > .5:
+                                rospy.logwarn('[环视10825] %s 里程计航向跳变，中止本次环视', tag)
+                                return False
+                            turned += delta if speed > 0 else -delta
+                        previous = yaw
+                        if turned >= goal-.001:
+                            rospy.loginfo('[环视10825] %s 实测完成 %.1f°', tag, math.degrees(turned))
+                            return True
+                        if turned-checkpoint >= .025:
+                            checkpoint, last_progress = turned, time.monotonic()
+                        if time.monotonic()-last_progress >= 2.:
+                            self._scan_partial_reason = '无正向转动进展'
+                            break
+                        t = Twist()
+                        t.angular.z = speed
+                        self.cmd_pub.publish(t)
                 if not self._wait_cancelable(0.05):
                     return False
             if time.monotonic() >= deadline and not rospy.is_shutdown():

@@ -178,6 +178,32 @@ class PatrolAndMappingV10829Tests(unittest.TestCase):
         c1.observe(0.5, 0.5)
         self.assertTrue(c1.stats()['complete'])
 
+        # _spin_in_place must pause safely on a brief transient /odom gap instead of aborting!
+        fe = FE.__new__(FE)
+        fe._run_lock = __import__('threading').RLock()
+        fe._run_local = __import__('threading').local()
+        fe.run_epoch = 1
+        fe.cancel_event = __import__('threading').Event()
+        fe.max_angular = 0.5
+        fe._cancelled = lambda token=None: False
+        fe._run_expired = lambda: False
+        fe._motion_allowed = lambda k: True
+        fe._wait_cancelable = lambda dt: True
+        cmds = []
+        fe.cmd_pub = types.SimpleNamespace(publish=lambda t: cmds.append(float(t.angular.z)))
+        fe._stop_robot = lambda: cmds.append(0.0)
+        seq = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.35), None, (0.0, 0.0, 0.70)] + [
+            (0.0, 0.0, (0.70 + 0.35 * i) % (2.0 * math.pi)) for i in range(1, 20)
+        ]
+        idx = {'i': 0}
+        def _wheel():
+            p = seq[min(idx['i'], len(seq) - 1)]
+            idx['i'] += 1
+            return p
+        fe._measured_wheel_pose = _wheel
+        self.assertTrue(fe._spin_in_place(0.35, 'test_gap'))
+        self.assertIn(0.0, cmds)
+
     def test_tcp_risk_patrol_wire_protocol_and_schedule_commands(self):
         n = tcp.TcpControlServer()
         msgs = []
