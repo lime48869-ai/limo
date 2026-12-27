@@ -90,8 +90,19 @@ class Coverage:
                 self.last_entry[k] = self.travel
             self.current = k
 
-    def register(self, xs, ys):
-        self.required.update(self.key(float(x),float(y)) for x,y in zip(xs,ys))
+    def register(self, xs, ys, min_cells=1):
+        if min_cells <= 1:
+            self.required.update(self.key(float(x), float(y)) for x, y in zip(xs, ys))
+            return
+        counts = {}
+        for x, y in zip(xs, ys):
+            k = self.key(float(x), float(y))
+            counts[k] = counts.get(k, 0) + 1
+        kept = [k for k, c in counts.items() if c >= min_cells]
+        if kept:
+            self.required.update(kept)
+        elif counts:
+            self.required.update(counts.keys())
 
     def stats(self):
         pending = sum(self.counts.get(k,0)<2 for k in self.required)

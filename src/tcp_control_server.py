@@ -124,12 +124,16 @@ try:
                                     laser_distance_at_bearing,
                                     read_camera_alignment, optical_to_laser_bearing,
                                     target_bearing_from_detections,
-                                    bbox_fill_ratio)
+                                    bbox_fill_ratio,
+                                    adaptive_furniture_view_max,
+                                    furniture_map_distance_tolerance)
     _VISUAL_SERVO_AVAILABLE = True
 except Exception:       # 核心缺失时优雅降级到旧视觉+激光双确认
     VisualServoCore = ServoConfig = None
     laser_distance_at_bearing = None
     target_bearing_from_detections = None
+    adaptive_furniture_view_max = None
+    furniture_map_distance_tolerance = None
     _VISUAL_SERVO_AVAILABLE = False
 
 
@@ -247,6 +251,33 @@ def yaw_to_quaternion(yaw):
 # ================================================================
 # v10.6 视觉主导导航：可单测的纯判定函数（不依赖 self / rospy）
 # ================================================================
+def midroute_clearance_ok(health, min_front=0.65, min_all=0.36):
+    """Clearance gate for mid-route visual handoff (SemSafeNav v10.8.28).
+
+    Prevents abandoning move_base global obstacle avoidance while traversing a
+    doorway jamb or cautious narrow passage. Returns True when health is absent
+    (for unit-test mocks without live safety health payloads).
+    """
+    if not isinstance(health, dict):
+        return True
+    if str(health.get('mode', '')).strip().lower() == 'cautious':
+        return False
+    level = str(health.get('motion_level', '')).strip().upper()
+    if level and level != 'CLEAR':
+        return False
+    for key, limit in (('front_min', float(min_front)), ('min', float(min_all))):
+        val = health.get(key)
+        if val is None:
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fval) and fval < limit:
+            return False
+    return True
+
+
 def should_handoff_to_dock(seen, frames_seen, bearing_rad, distance,
                            bearing_tol=math.radians(35.0), max_dist=2.5, need_frames=2):
     """粗导航途中是否应立即终止地图导航、切视觉伺服对接。
@@ -527,6 +558,16 @@ class TcpControlServer(object):
         self.require_current_semantic_projection = bool(rospy.get_param('~require_current_semantic_projection', True))
         self.target_confidence = float(rospy.get_param('~target_confidence', 0.5))
         self.servo_sync_tolerance = float(rospy.get_param('~servo_sync_tolerance', 0.5))
+        # v10.8.28 SemSafeNav ablation-controllable modules (all enabled by default;
+        # toggleable via ROS params for controlled scientific ablation experiments).
+        self.global_seed_mode = str(rospy.get_param('~global_seed_mode', 'semantic')).strip().lower()
+        self.adaptive_dock_band = bool(rospy.get_param('~adaptive_dock_band', True))
+        self.track_hysteresis_enabled = bool(rospy.get_param('~track_hysteresis_enabled', True))
+        self.reloc_handoff_guard = bool(rospy.get_param('~reloc_handoff_guard', True))
+        self.midroute_handoff_enabled = bool(rospy.get_param('~midroute_handoff_enabled', True))
+        self.midroute_handoff_clearance_gate = bool(rospy.get_param('~midroute_handoff_clearance_gate', True))
+        self.midroute_handoff_min_front_m = float(rospy.get_param('~midroute_handoff_min_front_m', 0.65))
+        self.midroute_handoff_min_all_m = float(rospy.get_param('~midroute_handoff_min_all_m', 0.36))
         for value in (self.manual_command_timeout, self.max_manual_duration, self.servo_sync_tolerance):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError('超时及同步参数必须为有限正数')
@@ -1786,6 +1827,176 @@ class TcpControlServer(object):
         rospy.logwarn('[定位10816] 局部候选未通过新帧验证，转全局定位')
         return False
 
+    def _collect_live_semantic_observations(self, min_capture=None):
+        """Extract fresh live YOLO furniture observations as base-frame bearings (+ optional laser ranges)."""
+        self._yolo_lock.acquire()
+        try:
+            frames = list(self._yolo_history)
+            meta_map = dict(self._yolo_meta)
+        finally:
+            self._yolo_lock.release()
+        if not frames:
+            return []
+        hfov = math.radians(self.servo_hfov)
+        out = []
+        # Check the latest fresh frame (or most recent within 1.5s after min_capture)
+        for stamp, dets, fw in reversed(frames[-3:]):
+            if self._frame_age(stamp) > 1.5:
+                continue
+            meta = meta_map.get(stamp, {})
+            capture = meta.get('capture')
+            if min_capture is not None and (capture is None or capture < min_capture):
+                continue
+            for det in dets or []:
+                if not isinstance(det, dict):
+                    continue
+                lbl = str(det.get('label', det.get('class_name', ''))).strip().lower()
+                try:
+                    conf = float(det.get('confidence', 0.0))
+                except (ValueError, TypeError):
+                    continue
+                if not lbl or not math.isfinite(conf) or conf < 0.45:
+                    continue
+                seen, opt_b, _ = target_bearing_from_detections([det], [lbl], fw, hfov)
+                if not seen or opt_b is None or not math.isfinite(opt_b):
+                    continue
+                base_b = self._camera_to_base_bearing(opt_b)
+                rng = None
+                if capture is not None:
+                    d_cap, _, d_cur, _, _ = self._paired_target_ranges(capture, base_b)
+                    rng = d_cap if d_cap is not None else d_cur
+                out.append({'label': lbl, 'bearing': base_b, 'confidence': conf, 'range': rng})
+            if out:
+                break
+        return out
+
+    def _try_global_pose_seed(self):
+        """SemCSM-AMCL: Global multi-resolution correlative scan matching + monocular
+        semantic landmark disambiguation, still certified by AMCL + 3-frame ScanAlignment."""
+        mode = getattr(self, 'global_seed_mode', 'off')
+        if mode not in ('geo', 'semantic', 'semantic_naive'):
+            return False
+        use_sem = mode in ('semantic', 'semantic_naive')
+        try:
+            from global_pose_seed import propose_global, extract_semantic_landmarks
+        except ImportError as exc:
+            rospy.logwarn('[全局定位10828] 依赖缺失: %s', str(exc))
+            return False
+        if self._latest_grid is None or self._scan_age() > 0.6:
+            return False
+        with self._grid_lock:
+            grid = self._latest_grid
+        landmarks = []
+        if use_sem:
+            semap = self._read_semantic_map()
+            if semap:
+                if mode == 'semantic_naive':
+                    landmarks = extract_semantic_landmarks(
+                        semap, self.nav_origin, include_movable=True, use_idf=False)
+                else:
+                    landmarks = extract_semantic_landmarks(semap, self.nav_origin)
+        t_start = time.monotonic()
+        proposal = None
+        status = 'weak'
+        detail = ''
+        diag = {}
+        peeks = 0
+        min_capture = None
+        for step_idx in range(3):
+            if self._cancelled():
+                return False
+            if self._scan_age() > 0.6:
+                self._wait_cancel(0.15)
+            with self._scan_lock:
+                scan = self._latest_scan
+            laser = self._laser_pose_in_base(scan)
+            if scan is None or laser is None:
+                return False
+            live_obs = (self._collect_live_semantic_observations(min_capture=min_capture)
+                        if use_sem else [])
+            if step_idx == 0 and use_sem and landmarks and not live_obs:
+                for _ in range(5):
+                    if self._cancelled():
+                        return False
+                    self._wait_cancel(0.12)
+                    live_obs = self._collect_live_semantic_observations(min_capture=min_capture)
+                    if live_obs:
+                        break
+            try:
+                proposal, status, detail = propose_global(
+                    grid, scan, laser,
+                    semantic_landmarks=landmarks,
+                    live_observations=live_obs,
+                    mode=mode,
+                    cancelled=self._cancelled,
+                    diagnostics=diag)
+            except (ValueError, TypeError, AttributeError, IndexError, KeyError) as exc:
+                rospy.logwarn('[全局定位10828] 匹配异常: %s', str(exc))
+                return False
+            rospy.loginfo('[全局定位10828] step=%d mode=%s status=%s obs=%d lms=%d %s',
+                          step_idx, mode, status, len(live_obs), len(landmarks), detail)
+            if proposal is not None or status != 'ambiguous' or not use_sem or not landmarks:
+                break
+            if step_idx >= 2:
+                break
+            # Active semantic peek: rotate 120 deg to observe disambiguating room landmarks
+            peeks += 1
+            self._push_json({'type': 'nav', 'state': 'starting',
+                             'message': '全局语义辅助定位转向观察(%d/2)…' % peeks})
+            if not self._spin_angle(math.radians(120.0), self.reloc_spin_rate):
+                break
+            self._wait_cancel(0.35)
+            min_capture = self._ros_seconds()
+            wait_end = time.monotonic() + 1.2
+            while time.monotonic() < wait_end and not self._cancelled():
+                if self._collect_live_semantic_observations(min_capture=min_capture):
+                    break
+                self._wait_cancel(0.1)
+        if proposal is None or self._cancelled():
+            rospy.loginfo('RELOC10828 %s', json.dumps({
+                'mode': mode, 'status': status, 'confirmed': False, 'peeks': peeks,
+                'elapsed_sec': round(time.monotonic() - t_start, 3), 'diag': diag,
+            }, ensure_ascii=False))
+            return False
+        # Seed AMCL with the SemCSM proposal and enforce unmodified 3-frame ScanAlignment check
+        self._pose_received = None
+        self.pose_cov = {'xx': 9., 'yy': 9., 'aa': 9.}
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = rospy.Time.now()
+        msg.pose.pose.position.x = proposal['x']
+        msg.pose.pose.position.y = proposal['y']
+        msg.pose.pose.orientation.z = math.sin(proposal['yaw'] / 2.0)
+        msg.pose.pose.orientation.w = math.cos(proposal['yaw'] / 2.0)
+        msg.pose.covariance[0] = msg.pose.covariance[7] = 0.04
+        msg.pose.covariance[35] = 0.03
+        self.initialpose_pub.publish(msg)
+        rospy.loginfo('[全局定位10828] 候选初始化AMCL (%.2f,%.2f,%.1f度)，等待三帧扫描验证',
+                      proposal['x'], proposal['y'], math.degrees(proposal['yaw']))
+        for _ in range(3):
+            if self._cancelled():
+                return False
+            self._request_nomotion_update(times=2)
+            self._wait_cancel(0.25)
+            if not self._reloc_converged() or not self._pose_fresh():
+                continue
+            ok, align_detail = self._confirm_scan_alignment()
+            if ok and self._reloc_converged() and self._pose_fresh():
+                self.reloc_quality = 'good'
+                rospy.loginfo('[全局定位10828] 全局候选经AMCL及三帧验证通过: %s', align_detail)
+                rospy.loginfo('RELOC10828 %s', json.dumps({
+                    'mode': mode, 'status': status, 'confirmed': True, 'peeks': peeks,
+                    'elapsed_sec': round(time.monotonic() - t_start, 3),
+                    'proposal': proposal, 'align': align_detail, 'diag': diag,
+                }, ensure_ascii=False))
+                return True
+        rospy.logwarn('[全局定位10828] 全局候选未通过新帧验证，回退标准AMCL全局定位')
+        rospy.loginfo('RELOC10828 %s', json.dumps({
+            'mode': mode, 'status': status + '_unconfirmed', 'confirmed': False, 'peeks': peeks,
+            'elapsed_sec': round(time.monotonic() - t_start, 3), 'proposal': proposal, 'diag': diag,
+        }, ensure_ascii=False))
+        return False
+
     def _relocalize_spin(self):
         """导航前重定位（每个导航会话只做一次，goto 与 patrol 共用）。
         返回 (ok: bool, msg: str)。
@@ -1804,6 +2015,9 @@ class TcpControlServer(object):
         if mode == 'global' and getattr(self, 'local_seed_enabled', False):
             if self._try_local_pose_seed():
                 return True, '激光候选初始化及AMCL多帧定位确认通过'
+            if self._cancelled():return False, '定位已取消'
+            if self._try_global_pose_seed():
+                return True, '全局语义辅助匹配初始化及AMCL多帧定位确认通过'
             if self._cancelled():return False, '定位已取消'
         if mode == 'origin':
             self._publish_initial_pose()
@@ -2142,12 +2356,13 @@ class TcpControlServer(object):
             return float('inf')
         return max(meta['age'] + time.monotonic() - meta['received'], ros_age)
 
-    def _valid_detections(self, dets, cats, fw):
+    def _valid_detections(self, dets, cats, fw, min_conf=None):
+        threshold = self.target_confidence if min_conf is None else float(min_conf)
         valid = []
         for det in dets:
             try:
                 bb = det.get('bbox')
-                if (not self._match_target(det, cats) or float(det.get('confidence', 0)) < self.target_confidence
+                if (not self._match_target(det, cats) or float(det.get('confidence', 0)) < threshold
                         or not math.isfinite(float(det.get('confidence', 0)))
                         or not isinstance(bb, (list, tuple)) or len(bb) != 4):
                     continue
@@ -2173,24 +2388,39 @@ class TcpControlServer(object):
         return same and (iou >= 0.2 or center_delta <= 0.12), iou - center_delta
 
     def _select_target(self, dets, cats, fw, hfov, observation_id):
-        valid = self._valid_detections(dets, cats, fw)
-        if not valid:
-            return False, None, None
         previous = self._target_binding
         if (previous is not None and len(observation_id) == 3 and
                 previous['observation_id'][:2] != observation_id[:2]):
             previous = None
-        if previous is not None:
+        valid = self._valid_detections(dets, cats, fw)
+        now = time.monotonic()
+        hysteresis = False
+        if valid:
+            matches = ([(self._bbox_continuity(previous['det'], d, fw)[1], d)
+                        for d in valid if self._bbox_continuity(previous['det'], d, fw)[0]]
+                       if previous is not None else [])
+            if matches:
+                chosen = max(matches, key=lambda item: item[0])[1]
+            else:
+                chosen = min(valid, key=lambda d: abs((d['bbox'][0] + d['bbox'][2])/2/fw - 0.5))
+                self._target_serial += 1
+        elif (getattr(self, 'track_hysteresis_enabled', True)
+              and previous is not None and now - previous.get('t', now) <= 2.0):
+            # Maintain an already-locked track across mid-range confidence dips down to
+            # the aggressive runtime threshold (conf_coco=0.40) when spatially continuous;
+            # initial acquisition and arrival confirmation still require target_confidence.
+            track_conf = min(self.target_confidence, float(runtime_tuning_payload(True)['conf_coco']))
+            relaxed = self._valid_detections(dets, cats, fw, min_conf=track_conf)
             matches = [(self._bbox_continuity(previous['det'], d, fw)[1], d)
-                       for d in valid if self._bbox_continuity(previous['det'], d, fw)[0]]
-        else:
-            matches = []
-        if matches:
+                       for d in relaxed if self._bbox_continuity(previous['det'], d, fw)[0]]
+            if not matches:
+                return False, None, None
             chosen = max(matches, key=lambda item: item[0])[1]
+            hysteresis = True
         else:
-            chosen = min(valid, key=lambda d: abs((d['bbox'][0] + d['bbox'][2])/2/fw - 0.5))
-            self._target_serial += 1
-        self._target_binding = {'det': chosen, 'id': self._target_serial, 'observation_id': observation_id}
+            return False, None, None
+        self._target_binding = {'det': chosen, 'id': self._target_serial,
+                                'observation_id': observation_id, 't': now, 'hysteresis': hysteresis}
         seen, bearing, _ = target_bearing_from_detections([chosen], cats, fw, hfov)
         return seen, self._camera_to_base_bearing(bearing), chosen
 
@@ -2830,7 +3060,12 @@ class TcpControlServer(object):
         cfg.loss_frames = self.servo_loss_frames
         cfg.loss_frames_patience = self.servo_loss_frames_patience
         cfg.max_seconds = self.servo_max_seconds
-        if {'refrigerator', 'fridge'}.intersection(target_cats):
+        if getattr(self, 'adaptive_dock_band', True) and adaptive_furniture_view_max is not None:
+            view_max = adaptive_furniture_view_max(target_cats, self.servo_hfov)
+            if view_max > 0.0:
+                cfg.furniture_view_max = view_max
+                cfg.bearing_center_tol_deg = 8.
+        elif {'refrigerator', 'fridge'}.intersection(target_cats):
             cfg.furniture_view_max = .70
             cfg.bearing_center_tol_deg = 8.
         return cfg
@@ -2877,7 +3112,8 @@ class TcpControlServer(object):
             return False, None, None, True
         seen, bearing, det = self._select_target(dets, target_cats, fw, hfov, meta['id'])
         if seen:
-            self._parsed_observation.update(det=det, target_id=self._target_binding['id'])
+            self._parsed_observation.update(det=det, target_id=self._target_binding['id'],
+                                            hysteresis=bool(self._target_binding.get('hysteresis')))
             return True, bearing, bbox_fill_ratio(det.get('bbox'), fw), False
         persist = float(getattr(self, 'detect_persist_sec', 0.5))
         for old_stamp, old_dets, old_fw in reversed(frames[:-1]):
@@ -3135,14 +3371,26 @@ class TcpControlServer(object):
                 if ranges_ok and cfg.furniture_view_max and lo <= laser_d <= hi:
                     ranges_ok = abs(current_d-laser_d) <= .10
                     # A closer chair on the same camera bearing may supply the scan.
-                    # Verify wider standoff against the mapped refrigerator when available.
+                    # Verify wider standoff against the mapped furniture when available.
                     if self._dock_map_target is not None and laser_d > cfg.stop_distance+cfg.settle_tol:
+                        map_tol = (furniture_map_distance_tolerance(target_cats)
+                                   if (getattr(self, 'adaptive_dock_band', True)
+                                       and furniture_map_distance_tolerance is not None)
+                                   else .35)
                         ranges_ok = (ranges_ok and self._pose_fresh() and
-                                     abs(self._pose_dist_to(*self._dock_map_target)-current_d) <= .35)
+                                     abs(self._pose_dist_to(*self._dock_map_target)-current_d) <= map_tol)
 
                 data_fresh = (observation.get('det_age', float('inf')) <= 1.5
                               and (capture_after is None or (observation.get('capture') or 0.) > capture_after)
                               and ranges_ok and self._health_ok())
+                if (seen and laser_d is not None and lo <= laser_d <= hi
+                        and core.confirm_count == 0
+                        and (observation.get('hysteresis')
+                             or ('confidence' in (observation.get('det') or {})
+                                 and float(observation['det']['confidence']) < self.target_confidence))):
+                    # Require >= target_confidence inside the docking band before a continuous
+                    # hysteresis track may sustain confirmation across minor confidence wobble.
+                    stale = True
                 fresh = data_fresh and not stale
                 if data_fresh and not first_data_seen:
                     core.reset(now=now)
@@ -3275,14 +3523,30 @@ class TcpControlServer(object):
         return bearing, distance
 
     def _should_handoff_now(self, target_cats):
+        if getattr(self, 'midroute_handoff_clearance_gate', True):
+            with self._task_lock:
+                health = dict(self._health) if isinstance(self._health, dict) else None
+            if not midroute_clearance_ok(
+                    health,
+                    min_front=getattr(self, 'midroute_handoff_min_front_m', 0.65),
+                    min_all=getattr(self, 'midroute_handoff_min_all_m', 0.36)):
+                return False
         streak, bearing, capture = self._handoff_track(target_cats)
         if streak < self.handoff_need_frames or bearing is None:
             return False
         distance, _, current, _, _ = self._paired_target_ranges(capture, bearing)
-        if distance is None or current is None or current > self.handoff_max_dist:
+        eff_max_dist = self.handoff_max_dist
+        if getattr(self, 'adaptive_dock_band', True) and adaptive_furniture_view_max is not None and target_cats:
+            vm = adaptive_furniture_view_max(target_cats, self.servo_hfov)
+            if vm > 0.70:
+                eff_max_dist = max(eff_max_dist, vm + 1.0)
+        if distance is None or current is None or current > eff_max_dist:
             return False
+        btol = (min(self.handoff_bearing_tol, math.radians(28.0))
+                if getattr(self, 'midroute_handoff_clearance_gate', True)
+                else self.handoff_bearing_tol)
         return should_handoff_to_dock(True, streak, bearing, distance,
-            bearing_tol=self.handoff_bearing_tol, max_dist=self.handoff_max_dist,
+            bearing_tol=btol, max_dist=eff_max_dist,
             need_frames=self.handoff_need_frames)
 
     def _approach_pose_for_standoff(self, x, y, entry=None, standoff=None):
@@ -3295,35 +3559,51 @@ class TcpControlServer(object):
         finally:
             self.object_stop_dist = saved
 
-    def _object_approach_goals(self, x, y, entry=None):
+    def _object_approach_goals(self, x, y, entry=None, preferred=None, exclude=None):
         from object_approach import approach_goals
         self._approach_diagnostic = {'reason': 'pose_not_fresh'}
+        if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+            self._request_nomotion_update(times=2)
         if not self._pose_fresh():
             return []
         with self._grid_lock:
             grid = self._latest_grid
         diag = {}
-        goals = approach_goals(grid, dict(self.robot_pose), (x, y), self.coarse_standoff, diagnostics=diag,
-                               observer=(entry or {}).get('observer_map_xy'))
+        standoff = float(preferred) if preferred is not None else self.coarse_standoff
+        kw = {'diagnostics': diag, 'observer': (entry or {}).get('observer_map_xy')}
+        if exclude:
+            kw['exclude'] = exclude
+        goals = approach_goals(grid, dict(self.robot_pose), (x, y), standoff, **kw)
         self._approach_diagnostic = diag
         rospy.loginfo('[观察点10821] %s', json.dumps(diag, ensure_ascii=False))
         return goals
 
     def _navigate_object_region(self, x, y, entry, target_cats):
         self._last_object_view = None
-        goals = self._object_approach_goals(x, y, entry)
+        pref = self.coarse_standoff
+        if getattr(self, 'adaptive_dock_band', True) and adaptive_furniture_view_max is not None and target_cats:
+            vm = adaptive_furniture_view_max(target_cats, self.servo_hfov)
+            if vm > 0.70:
+                pref = max(pref, vm + 0.25)
+        goals = (self._object_approach_goals(x, y, entry, preferred=pref)
+                 if pref != self.coarse_standoff else self._object_approach_goals(x, y, entry))
         if not goals:
             return 'FAILED', '目标附近没有已知可达的观察位置：%s' % getattr(self, '_approach_diagnostic', {}).get('reason', 'pose_not_fresh')
         end = time.monotonic() + self.nav_goal_timeout
         result = ('FAILED', '目标区域不可达')
-        for i, (gx, gy, yaw) in enumerate(goals):
-            if self._cancelled() or time.monotonic() >= end:
-                break
-            budget = max(.01, (end-time.monotonic()) / (len(goals)-i))
-            self._last_object_view = (gx, gy, yaw)
-            result = self._send_coarse_goal_and_wait(gx, gy, yaw, target_cats, timeout=budget)
-            if result[0] in ('ARRIVED', 'HANDOFF') or self._cancelled():
-                return result
+        prev_attempts = getattr(self, '_region_goal_attempts', None)
+        self._region_goal_attempts = 2 if len(goals) > 1 else 3
+        try:
+            for i, (gx, gy, yaw) in enumerate(goals):
+                if self._cancelled() or time.monotonic() >= end:
+                    break
+                budget = max(.01, (end-time.monotonic()) / (len(goals)-i))
+                self._last_object_view = (gx, gy, yaw)
+                result = self._send_coarse_goal_and_wait(gx, gy, yaw, target_cats, timeout=budget)
+                if result[0] in ('ARRIVED', 'HANDOFF') or self._cancelled():
+                    return result
+        finally:
+            self._region_goal_attempts = prev_attempts
         return result
 
     def _retry_object_views(self, x, y, entry, label, target_cats):
@@ -3337,10 +3617,18 @@ class TcpControlServer(object):
         if previous is not None:
             tried.append(previous)
         detail = '其他观察点未能确认目标'
+        pref = self.coarse_standoff
+        if getattr(self, 'adaptive_dock_band', True) and adaptive_furniture_view_max is not None and target_cats:
+            vm = adaptive_furniture_view_max(target_cats, self.servo_hfov)
+            if vm > 0.70:
+                pref = max(pref, vm + 0.25)
         for attempt in range(2):
+            if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+                self._request_nomotion_update(times=2)
             if self._cancelled() or not self._pose_fresh() or not self._health_ok():
                 return False, '换位观察已取消或定位/激光失效'
-            goals = self._object_approach_goals(x, y, entry)
+            goals = (self._object_approach_goals(x, y, entry, preferred=pref)
+                     if pref != self.coarse_standoff else self._object_approach_goals(x, y, entry))
             choices = [g for g in goals
                        if math.hypot(g[0]-self.robot_pose['x'], g[1]-self.robot_pose['y']) >= .30
                        and all(math.hypot(g[0]-q[0], g[1]-q[1]) >= .45 for q in tried)]
@@ -3350,8 +3638,13 @@ class TcpControlServer(object):
             tried.append((gx, gy, yaw))
             rospy.loginfo('[换位10820] %s 观察点%d/2 (%.2f,%.2f)，重新导航后视觉确认',
                           label, attempt+1, gx, gy)
-            status, detail = self._send_coarse_goal_and_wait(
-                gx, gy, yaw, target_cats, timeout=min(35., self.nav_goal_timeout), attempts=1)
+            self._handoff_block_origin = ((self.robot_pose['x'], self.robot_pose['y'])
+                                          if getattr(self, 'reloc_handoff_guard', True) else None)
+            try:
+                status, detail = self._send_coarse_goal_and_wait(
+                    gx, gy, yaw, target_cats, timeout=min(35., self.nav_goal_timeout), attempts=1)
+            finally:
+                self._handoff_block_origin = None
             if self._cancelled():
                 return False, '换位观察已取消'
             if status not in ('ARRIVED', 'HANDOFF'):
@@ -3361,7 +3654,9 @@ class TcpControlServer(object):
                 return True, detail
         return False, detail
 
-    def _send_coarse_goal_and_wait(self, x, y, yaw, target_cats, timeout=None, attempts=3):
+    def _send_coarse_goal_and_wait(self, x, y, yaw, target_cats, timeout=None, attempts=None):
+        if attempts is None:
+            attempts = getattr(self, '_region_goal_attempts', None) or 3
         end = time.monotonic()+float(timeout or self.nav_goal_timeout)
         for attempt in range(attempts):
             if time.monotonic() >= end:
@@ -3378,6 +3673,8 @@ class TcpControlServer(object):
             if attempt+1 < attempts or status == 'OBSTACLE':
                 self._recover_obstacle()
                 self._clear_costmaps()
+                if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+                    self._request_nomotion_update(times=2)
         return status, detail+'；恢复重试预算耗尽'
 
     def _send_coarse_goal_once(self, x, y, yaw, target_cats, timeout=None):
@@ -3395,6 +3692,8 @@ class TcpControlServer(object):
         goal.target_pose.pose.orientation.y = q['y']
         goal.target_pose.pose.orientation.z = q['z']
         goal.target_pose.pose.orientation.w = q['w']
+        if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+            self._request_nomotion_update(times=2)
         with self._task_lock:
             if self._cancelled():
                 return 'BLOCKED', self._blocked_reason or '导航已取消'
@@ -3422,8 +3721,14 @@ class TcpControlServer(object):
                 self.move_base_client.cancel_goal()
                 self.cmd_vel_pub.publish(Twist())
                 return 'FAILED', '定位或激光健康失效，已取消粗导航目标'
-            # 途中看到目标即切伺服（每 1s 轮询一次，不破坏 BLOCKED 响应）
-            if target_cats and self._should_handoff_now(target_cats):
+            # 途中看到目标即切伺服（每 1s 轮询一次，不破坏 BLOCKED 响应）；
+            # 换位重试期须先离开刚失败的位置 >=0.45m，避免原地瞬切回同一点死循环。
+            origin = getattr(self, '_handoff_block_origin', None)
+            moved_from_failed = (origin is None or
+                                 math.hypot(self.robot_pose['x'] - origin[0],
+                                            self.robot_pose['y'] - origin[1]) >= 0.45)
+            if (target_cats and getattr(self, 'midroute_handoff_enabled', True)
+                    and moved_from_failed and self._should_handoff_now(target_cats)):
                 self._cancel_goals()
                 rospy.loginfo("[视觉-v10.6] 粗导航途中连续%d帧看到目标，立即切视觉伺服、终止地图导航",
                               self._frames_target_seen(target_cats))
@@ -4169,19 +4474,26 @@ class TcpControlServer(object):
                 self._push_json({"type": "nav", "state": "navigating", "target": query,
                                  "label": c_label, "message": "按地图前往%s附近可达观察点" % query})
                 self._record_target_evidence(query, (cx, cy, c_label, c_entry), 'attempt')
+                if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+                    self._request_nomotion_update(times=2)
                 status, msg = self._navigate_object_region(cx, cy, c_entry, target_cats)
+                near_rad = self.coarse_reached_radius
+                if getattr(self, 'adaptive_dock_band', True) and adaptive_furniture_view_max is not None and target_cats:
+                    vm = adaptive_furniture_view_max(target_cats, self.servo_hfov)
+                    if vm > 0.70:
+                        near_rad = max(near_rad, vm + 0.35)
                 if status == "BLOCKED":
                     d_now = self._pose_dist_to(cx, cy)
                     rospy.logwarn("[视觉-v10.6] 粗导航 BLOCKED，当前距该区域 %.2fm", d_now)
-                    if not coarse_close_enough(False, d_now, self.coarse_reached_radius):
-                        last_detail = "通道被堵且未靠近到%.1fm内" % self.coarse_reached_radius
+                    if not coarse_close_enough(False, d_now, near_rad):
+                        last_detail = "通道被堵且未靠近到%.1fm内" % near_rad
                         continue   # 换下一个候选区域
                     rospy.logwarn("[视觉-v10.6] 虽被堵但已在%.1fm内，仍尝试视觉对接",
-                                  self.coarse_reached_radius)
+                                  near_rad)
                 # ---- 阶段3：到达/途中抢占/已在半径内 -> 进程内视觉伺服 ----
                 near = (status in ("ARRIVED", "HANDOFF") or
                         (not self._cancelled() and self._pose_fresh() and self._health_ok() and
-                         self._pose_dist_to(cx, cy) <= self.coarse_reached_radius))
+                         self._pose_dist_to(cx, cy) <= near_rad))
                 if not near:
                     last_detail = "粗导航未能靠近：%s" % msg
                     rospy.logwarn("[视觉-v10.6.5] 候选区域 %d/%d 未靠近(%s)，换下一个",

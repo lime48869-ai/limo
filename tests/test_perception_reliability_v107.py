@@ -260,6 +260,26 @@ class DetectionReliability(OfflineCase):
         self.assertEqual(server.fall.hits, 0)
         self.assertGreater(server._capture_epoch, epoch)
 
+    @unittest.skipUnless(HAS_NUMPY, 'numpy unavailable')
+    def test_ros_image_cb_decodes_rgb8_and_clamps_future_stamp(self):
+        server = self.server()
+        # 2x3 rgb8 image: pixel (0,0) = R=10, G=20, B=30 -> BGR = (30, 20, 10)
+        raw = bytes([10, 20, 30] * 6)
+        msg = NS(height=2, width=3, encoding='rgb8', step=9, data=raw,
+                 header=NS(stamp=Stamp(99.9)))
+        server._ros_image_cb(msg)
+        frame, meta = server._frame_snapshot()
+        self.assertEqual(frame.shape, (2, 3, 3))
+        self.assertEqual(tuple(int(v) for v in frame[0, 0]), (30, 20, 10))
+        self.assertAlmostEqual(meta['capture_stamp'], 99.9)
+        # Future header stamp (ahead of /clock) clamps safely to rospy.Time.now().
+        msg_future = NS(height=2, width=3, encoding='bgr8', step=9, data=raw,
+                        header=NS(stamp=Stamp(100.05)))
+        server._ros_image_cb(msg_future)
+        frame2, meta2 = server._frame_snapshot()
+        self.assertEqual(tuple(int(v) for v in frame2[0, 0]), (10, 20, 30))
+        self.assertAlmostEqual(meta2['capture_stamp'], 100.0)
+
     def test_schema_snapshot_and_refresh_age(self):
         server = self.server()
         server._record_capture(Frame(), 99.8, 999.8)

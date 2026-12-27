@@ -33,8 +33,9 @@ def planned_opening_mask(values, resolution, minimum=.40):
             right = np.minimum.accumulate(np.where(boundary, indices, width)[:, ::-1], axis=1)[:, ::-1]
             narrow = (left >= 0) & (right < width) & ((right - left - 1) * resolution < minimum - 1e-8)
             walls = lines[section] >= 65
-            narrow &= np.take_along_axis(walls, left.clip(0, width-1), axis=1)
-            narrow &= np.take_along_axis(walls, right.clip(0, width-1), axis=1)
+            row_idx = np.arange(walls.shape[0], dtype=np.int32)[:, None]
+            narrow &= walls[row_idx, left.clip(0, width-1)]
+            narrow &= walls[row_idx, right.clip(0, width-1)]
             result[section] &= ~narrow
     return allowed
 

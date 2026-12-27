@@ -22,6 +22,75 @@ REASON_TOO_CLOSE_NO_TARGET = "激光距离低于到达下限，安全停止"
 REASON_INVALID = "观测含非有限数值或无效时间，安全停止"
 REASON_STALE = "视觉或激光证据停流/过期，安全停止"
 
+# Physical horizontal width priors (meters) and conservative max viewing standoff
+# for floor-height monocular cameras (z~0.165m, HFOV~70 deg). Keeps large/elevated
+# furniture inside a recognizable framing ratio instead of driving into blind close range.
+FURNITURE_VIEW_PRIORS = {
+    'refrigerator': (0.70, 0.70, 0.35),
+    'fridge': (0.70, 0.70, 0.35),
+    'couch': (1.80, 1.20, 0.70),
+    'sofa': (1.80, 1.20, 0.70),
+    'bed': (1.50, 1.15, 0.70),
+    'tv': (1.20, 1.55, 0.75),
+    'tvmonitor': (1.20, 1.55, 0.75),
+    'dining table': (1.40, 1.00, 0.65),
+    'table': (1.20, 0.95, 0.60),
+    'desk': (1.20, 0.95, 0.60),
+    'toilet': (0.55, 0.75, 0.45),
+    'sink': (0.60, 0.75, 0.45),
+    'chair': (0.55, 0.70, 0.45),
+}
+
+# Approximate top-edge height (meters) for elevated targets observed from low camera (~0.24m).
+FURNITURE_TOP_HEIGHT_M = {
+    'tv': 1.15,
+    'tvmonitor': 1.15,
+}
+
+
+def adaptive_furniture_view_max(target_cats, hfov_deg=70.0, target_fill=0.72, min_stop=0.30,
+                                vfov_deg=54.0, cam_height_m=0.24):
+    """Compute horizontal- and vertical-FOV-adaptive maximum verified docking standoff (meters).
+
+    Combines pinhole horizontal framing (for wide furniture like couch/bed) and vertical
+    elevation framing (for elevated screens like cabinet/wall-mounted TVs observed from
+    a low chassis camera). Refrigerator/fridge stays at 0.70m for v10.8.27 compatibility.
+    """
+    cats = [str(c).strip().lower() for c in (target_cats or ()) if c]
+    if not cats:
+        return 0.0
+    tan_half_h = math.tan(math.radians(max(30.0, min(120.0, float(hfov_deg))) * 0.5))
+    tan_half_v = math.tan(math.radians(max(25.0, min(100.0, float(vfov_deg))) * 0.5))
+    best = 0.0
+    for cat in cats:
+        prior = FURNITURE_VIEW_PRIORS.get(cat)
+        if prior is None:
+            continue
+        width_m, cap_m, _ = prior
+        fov_h = width_m / max(1e-3, 2.0 * target_fill * tan_half_h)
+        fov_v = 0.0
+        top_h = FURNITURE_TOP_HEIGHT_M.get(cat)
+        if top_h is not None and top_h > float(cam_height_m):
+            fov_v = (float(top_h) - float(cam_height_m)) / max(1e-3, 0.85 * tan_half_v)
+        standoff = max(float(min_stop), min(float(cap_m), max(fov_h, fov_v)))
+        # Preserve exact 0.70m fridge view band
+        if cat in ('refrigerator', 'fridge'):
+            standoff = 0.70
+        if standoff > best:
+            best = standoff
+    return round(best, 3)
+
+
+def furniture_map_distance_tolerance(target_cats):
+    """Anti-occlusion map-vs-laser consistency tolerance (meters), accounting for object half-depth."""
+    cats = [str(c).strip().lower() for c in (target_cats or ()) if c]
+    tol = 0.35
+    for cat in cats:
+        prior = FURNITURE_VIEW_PRIORS.get(cat)
+        if prior is not None and prior[2] > tol:
+            tol = prior[2]
+    return float(tol)
+
 
 @dataclass
 class ServoConfig(object):

@@ -7,7 +7,30 @@ from entry_policy import planned_opening_mask
 from cruise_planner import CruisePlanner
 
 
-def approach_goals(grid, pose, target, preferred=1., limit=3, diagnostics=None, observer=None):
+def _obstacle_distance_m(free, res):
+    """Euclidean distance (meters) from each free cell to nearest non-free cell."""
+    try:
+        from scipy.ndimage import distance_transform_edt
+        return distance_transform_edt(free) * float(res)
+    except Exception:
+        # Pure-NumPy multi-source BFS fallback when SciPy is unavailable in minimal mocks.
+        h, w = free.shape
+        dist = np.full((h, w), -1, dtype=np.int32)
+        ys, xs = np.nonzero(~free)
+        dist[ys, xs] = 0
+        q = deque(zip(xs.tolist(), ys.tolist()))
+        while q:
+            x, y = q.popleft()
+            nd = dist[y, x] + 1
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if 0 <= nx < w and 0 <= ny < h and dist[ny, nx] < 0:
+                    dist[ny, nx] = nd
+                    q.append((nx, ny))
+        return np.maximum(0, dist).astype(np.float64) * float(res)
+
+
+def approach_goals(grid, pose, target, preferred=1., limit=3, diagnostics=None, observer=None,
+                   exclude=None):
     diag = diagnostics if diagnostics is not None else {}
     diag.clear()
     diag.update(reason='invalid_grid', reachable=0, ring_candidates=0, footprint_rejected=0, visibility_rejected=0)
@@ -55,7 +78,11 @@ def approach_goals(grid, pose, target, preferred=1., limit=3, diagnostics=None, 
     diag['reachable']=len(xs)
     eligible = (d >= .40) & (d <= max(1.4, preferred+.4))
     diag['ring_candidates']=int(np.count_nonzero(eligible))
-    score = distance[ys,xs]*res + 1.5*np.abs(d-preferred)
+    obs_dist = _obstacle_distance_m(free, res)
+    # Strongly prefer viewpoints with comfortable clearance (>=0.38m) outside move_base's
+    # inflation rim so global planning avoids ABORTED on wall-hugging cells.
+    clearance_pen = 2.8 * np.maximum(0.0, 0.38 - obs_dist[ys, xs])
+    score = distance[ys,xs]*res + 1.5*np.abs(d-preferred) + clearance_pen
     # Use the known viewing side only as a bounded preference; an unreachable
     # or occluded historical viewpoint can never override the checks below.
     if observer is not None:
@@ -65,12 +92,15 @@ def approach_goals(grid, pose, target, preferred=1., limit=3, diagnostics=None, 
             cosine = ((wx-tx)*dx+(wy-ty)*dy)/(np.maximum(d, .001)*norm)
             score += .175*(1.-np.clip(cosine, -1., 1.))
     score[~eligible] = np.inf
+    excluded = list(exclude or ())
     out = []
-    for i in np.argsort(score, kind='stable'):
+    for i in np.argsort(score, kind='mergesort'):
         if not math.isfinite(float(score[i])) or len(out) >= limit:
             break
         x, y = float(wx[i]), float(wy[i])
         if any(math.hypot(x-q[0], y-q[1]) < .45 for q in out):
+            continue
+        if any(math.hypot(x-ex[0], y-ex[1]) < .45 for ex in excluded):
             continue
         yaw = math.atan2(ty-y, tx-x)
         if not CruisePlanner.footprint_clear(free,res,ox,oy,x,y,yaw):

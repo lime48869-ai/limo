@@ -270,26 +270,32 @@ class DetectionServer(object):
         self.runtime_topic = rospy.get_param('~runtime_topic', '/detection/runtime')
         rospy.Subscriber(self.runtime_topic, String, self._runtime_cb, queue_size=2)
 
-        # ---- 摄像头（video0/video1 漂移，自动探测）----
+        # ---- 摄像头（video0/video1 漂移，自动探测；可选 ~image_topic 订阅 ROS 图像供仿真/回放）----
+        self.image_topic = str(rospy.get_param('~image_topic', '')).strip()
         self.cap = None
-        candidate_ids = [self.camera_index] + [i for i in (0, 1, 2) if i != self.camera_index]
-        for cid in candidate_ids:
-            cap = cv2.VideoCapture(cid, cv2.CAP_V4L2)
-            if cap.isOpened():
-                ok_test, _ = cap.read()
-                if ok_test:
-                    self.cap = cap
-                    self.camera_index = cid
-                    rospy.loginfo("摄像头自动探测成功: /dev/video%d", cid)
-                    break
-            cap.release()
-        if self.cap is None:
-            rospy.logerr("摄像头打开失败，已尝试 /dev/video%s", candidate_ids)
-            rospy.logerr("请检查: ls /dev/video* 以及 fuser /dev/video0")
-            raise RuntimeError("摄像头打开失败")
-        rospy.loginfo("摄像头分辨率: %.0f x %.0f",
-                      self.cap.get(cv2.CAP_PROP_FRAME_WIDTH),
-                      self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if self.image_topic:
+            rospy.Subscriber(self.image_topic, RosImage, self._ros_image_cb,
+                             queue_size=2, buff_size=2 ** 22)
+            rospy.loginfo("图像输入模式: ROS 话题 %s（跳过 V4L2 探测）", self.image_topic)
+        else:
+            candidate_ids = [self.camera_index] + [i for i in (0, 1, 2) if i != self.camera_index]
+            for cid in candidate_ids:
+                cap = cv2.VideoCapture(cid, cv2.CAP_V4L2)
+                if cap.isOpened():
+                    ok_test, _ = cap.read()
+                    if ok_test:
+                        self.cap = cap
+                        self.camera_index = cid
+                        rospy.loginfo("摄像头自动探测成功: /dev/video%d", cid)
+                        break
+                cap.release()
+            if self.cap is None:
+                rospy.logerr("摄像头打开失败，已尝试 /dev/video%s", candidate_ids)
+                rospy.logerr("请检查: ls /dev/video* 以及 fuser /dev/video0")
+                raise RuntimeError("摄像头打开失败")
+            rospy.loginfo("摄像头分辨率: %.0f x %.0f",
+                          self.cap.get(cv2.CAP_PROP_FRAME_WIDTH),
+                          self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         self.running = True
 
@@ -459,6 +465,45 @@ class DetectionServer(object):
         if changed and time.time() - self._last_runtime_log > 1.0:
             self._last_runtime_log = time.time()
             rospy.logwarn("[检测] 运行时热调: %s", ', '.join(changed))
+
+    def _ros_image_cb(self, msg):
+        if not self.running:
+            return
+        try:
+            import numpy as np
+            h, w = int(msg.height), int(msg.width)
+            if h <= 0 or w <= 0 or not msg.data:
+                return
+            enc = str(getattr(msg, 'encoding', 'bgr8')).lower().strip()
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            channels = 1 if enc == 'mono8' else 4 if enc in ('rgba8', 'bgra8') else 3
+            step = int(getattr(msg, 'step', 0)) or (w * channels)
+            if buf.size < h * step:
+                return
+            rows = buf[:h * step].reshape(h, step)
+            if enc == 'bgr8':
+                frame = rows[:, :w * 3].reshape(h, w, 3).copy()
+            elif enc == 'rgb8':
+                frame = rows[:, :w * 3].reshape(h, w, 3)[:, :, ::-1].copy()
+            elif enc == 'bgra8':
+                frame = rows[:, :w * 4].reshape(h, w, 4)[:, :, :3].copy()
+            elif enc == 'rgba8':
+                frame = rows[:, :w * 4].reshape(h, w, 4)[:, :, [2, 1, 0]].copy()
+            elif enc == 'mono8':
+                gray = rows[:, :w]
+                frame = np.stack([gray, gray, gray], axis=-1).copy()
+            else:
+                rospy.logwarn_throttle(10, "不支持的 ROS 图像编码: %s", enc)
+                return
+            received = time.monotonic()
+            ros_now = rospy.Time.now().to_sec()
+            hdr = (msg.header.stamp.to_sec()
+                   if getattr(msg, 'header', None) is not None
+                   and getattr(msg.header, 'stamp', None) is not None else 0.0)
+            stamp = hdr if (math.isfinite(hdr) and 0.0 < hdr <= ros_now) else ros_now
+            self._record_capture(frame, stamp, received)
+        except Exception as exc:
+            rospy.logwarn_throttle(10, "ROS 图像回调异常: %s", str(exc))
 
     # ---------------- 摄像头线程 ----------------
     def camera_loop(self):
@@ -911,7 +956,8 @@ class DetectionServer(object):
                     pass
 
     def start(self):
-        threading.Thread(target=self.camera_loop, daemon=True).start()
+        if self.cap is not None:
+            threading.Thread(target=self.camera_loop, daemon=True).start()
         threading.Thread(target=self.detection_loop, daemon=True).start()
         threading.Thread(target=self.detect_server, daemon=True).start()
         threading.Thread(target=self.video_server, daemon=True).start()
@@ -919,7 +965,8 @@ class DetectionServer(object):
                       self.detect_port, self.video_port, self.detect_interval, self.model_set)
         rospy.spin()
         self.running = False
-        self.cap.release()
+        if self.cap is not None:
+            self.cap.release()
 
 
 if __name__ == '__main__':

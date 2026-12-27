@@ -82,6 +82,43 @@ class PlanningDoors(unittest.TestCase):
             cells[24,40] = endpoint
             self.assertTrue(planned_opening_mask(cells,.05)[28,40])
 
+    def test_planned_opening_mask_numpy113_compat_and_strip_boundaries(self):
+        from entry_policy import planned_opening_mask, forward_policy
+        # Simulate Ubuntu 18.04 / NumPy 1.13.3 where np.take_along_axis does not exist.
+        with mock.patch.object(np, 'take_along_axis', side_effect=AttributeError("no take_along_axis"), create=True):
+            for count, expected_allowed in ((7, False), (8, True), (9, True), (10, True)):
+                cells = rooms(count)
+                self.assertEqual(bool(planned_opening_mask(cells, .05)[26, 40]), expected_allowed)
+                self.assertEqual(bool(planned_opening_mask(cells.T, .05)[40, 26]), expected_allowed)
+            # Multi-strip grid (rows > 65536 // width) exercises strip slicing and row_idx.
+            wide = np.zeros((160, 500), dtype=np.int8)
+            wide[:, [0, -1]] = 100
+            wide[150, 200] = 100
+            wide[150, 208] = 100  # 7 free cells = 0.35 m (< 0.40 m) -> blocked
+            wide[152, 200] = 100
+            wide[152, 209] = 100  # 8 free cells = 0.40 m (>= 0.40 m) -> allowed
+            mask = planned_opening_mask(wide, .05)
+            self.assertFalse(bool(mask[150, 204]))
+            self.assertTrue(bool(mask[152, 204]))
+        # Preserve forward_policy 40 cm / 50 cm boundaries (35 blocked, 40/45/50 cautious, 55 normal).
+        for count, expected_mode in ((7, 'blocked'), (8, 'cautious'), (9, 'cautious'), (10, 'cautious'), (11, 'normal')):
+            cells = rooms(count)
+            mode, _ = forward_policy(grid(cells), (2.025, 1.425, 0.))
+            self.assertEqual(mode, expected_mode)
+
+    def test_cruise_and_approach_avoid_numpy115_stable_sort_alias(self):
+        real_argsort = np.argsort
+        def no_stable_argsort(a, *args, **kwargs):
+            if kwargs.get('kind') == 'stable':
+                raise ValueError("stable is an unrecognized kind of sort")
+            return real_argsort(a, *args, **kwargs)
+        cells = rooms(10)
+        with mock.patch.object(np, 'argsort', side_effect=no_stable_argsort):
+            point, reason = CruisePlanner().next_point(grid(cells), POSE)
+            self.assertIsNotNone(point, reason)
+            goals = approach_goals(grid(cells), POSE, TARGET)
+            self.assertTrue(goals)
+
     def test_observation_through_door_does_not_require_body_to_cross(self):
         goals = approach_goals(grid(rooms(7)), POSE, (2.2, 1.45))
         self.assertTrue(goals)

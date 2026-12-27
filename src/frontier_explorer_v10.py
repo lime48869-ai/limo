@@ -251,6 +251,7 @@ class FrontierExplorerV10(object):
         from task_progress import Coverage
         self._coverage = Coverage()
         self._coverage_excluded = []
+        self.coverage_clearance_m = float(rospy.get_param('~coverage_clearance_m', 0.32))
         self._breadcrumbs = []
         self._return_cooldowns = []
         self._no_goal_retry_at = 0.
@@ -1147,9 +1148,29 @@ class FrontierExplorerV10(object):
             self.last_select_diag = diag
             return None
 
+        cov_cells = reachable
+        cov_min_cells = 1
+        cov_r_m = float(getattr(self, 'coverage_clearance_m', 0.32))
+        if cov_r_m > 0.0:
+            cov_r = int(math.ceil(cov_r_m / max(1e-3, res)))
+            if 0 < cov_r <= 40:
+                free_grid = (grid >= 0) & (grid <= 25)
+                cpad = np.pad(free_grid, cov_r, mode='constant', constant_values=False)
+                cov_clear = free_grid.copy()
+                for cdy in range(-cov_r, cov_r + 1):
+                    for cdx in range(-cov_r, cov_r + 1):
+                        if math.hypot(cdx, cdy) * res <= cov_r_m:
+                            cov_clear &= cpad[cov_r + cdy:cov_r + cdy + height,
+                                              cov_r + cdx:cov_r + cdx + width]
+                filtered = [(x, y) for x, y in reachable if cov_clear[y, x]]
+                if filtered:
+                    cov_cells = filtered
+                    bin_cells = (float(self._coverage.size) / max(1e-3, res)) ** 2
+                    cov_min_cells = max(1, int(math.ceil(0.30 * bin_cells)))
         self._coverage.register(
-            (self.grid_to_world(x,y)[0] for x,y in reachable),
-            (self.grid_to_world(x,y)[1] for x,y in reachable))
+            (self.grid_to_world(x,y)[0] for x,y in cov_cells),
+            (self.grid_to_world(x,y)[1] for x,y in cov_cells),
+            min_cells=cov_min_cells)
 
         # 信息增益归一参考：最大簇大小
         max_size = max((c['size'] for c in clusters), default=1)
@@ -1617,7 +1638,8 @@ class FrontierExplorerV10(object):
         self._coverage_excluded=[p for p in self._coverage_excluded
                                 if p.get('retry_after',0)>time.monotonic()]
         point,_=CruisePlanner().next_point(grid,{'x':pose[0],'y':pose[1],'yaw':pose[2]},
-            self._coverage_excluded,coverage=self._coverage)
+            self._coverage_excluded,coverage=self._coverage,
+            coverage_clearance=float(getattr(self, 'coverage_clearance_m', 0.32)))
         if point is None:return None
         return {'wx':point['x'],'wy':point['y'],'yaw':point['yaw'],
                 'path_len_m':point['path_distance'],'kind':'coverage','narrow':False}

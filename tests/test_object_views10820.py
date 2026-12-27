@@ -73,5 +73,30 @@ class ViewTests(unittest.TestCase):
         n._send_coarse_goal_and_wait.assert_called_once()
         self.assertEqual(messages[-1]['state'],'arrived')
 
+    def test_retry_view_blocks_immediate_rehandoff_until_relocated(self):
+        n = self.n
+        n.move_base_client = mock.Mock()
+        n._cancel_goals = mock.Mock()
+        n._should_handoff_now = lambda cats: True
+        n._frames_target_seen = lambda cats: 2
+        steps = [0]
+        def wait_res(_dur):
+            steps[0] += 1
+            if steps[0] == 1:
+                n.robot_pose = {'x': 1.10, 'y': 1.0, 'yaw': 0.}  # only 0.10m from failed origin
+                return False
+            if steps[0] == 2:
+                n.robot_pose = {'x': 1.60, 'y': 1.0, 'yaw': 0.}  # 0.60m >= 0.45m relocated
+                return False
+            return True
+        n.move_base_client.wait_for_result.side_effect = wait_res
+        n._handoff_block_origin = (1.0, 1.0)
+        try:
+            status, _ = n._send_coarse_goal_once(2.0, 1.0, 0.0, ['refrigerator'], timeout=10.0)
+        finally:
+            n._handoff_block_origin = None
+        self.assertEqual(status, 'HANDOFF')
+        self.assertEqual(steps[0], 2)  # did NOT handoff at 0.0m or 0.10m, only after >=0.45m
+
 
 if __name__ == '__main__': unittest.main()

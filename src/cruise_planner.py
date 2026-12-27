@@ -43,7 +43,7 @@ class CruisePlanner(object):
                         return False
         return True
 
-    def next_point(self, grid, pose, excluded=(), coverage=None):
+    def next_point(self, grid, pose, excluded=(), coverage=None, coverage_clearance=0.0):
         """Return (point or None, diagnostic); choose new coverage at low travel cost.
 
         Excluded contains caller-selected cooldown points. Successful points
@@ -86,10 +86,31 @@ class CruisePlanner(object):
                     distance[ny, nx] = distance[y, x] + 1
                     queue.append((nx, ny))
         if coverage is not None:
-            ay, ax = np.nonzero(distance >= 0)
-            coverage.register(ox+(ax+.5)*res, oy+(ay+.5)*res)
+            cov_mask = distance >= 0
+            min_cells = 1
+            if coverage_clearance and coverage_clearance > radius:
+                cr = int(math.ceil(float(coverage_clearance) / res))
+                if cr <= 100:
+                    cpad = np.pad(free, cr, mode='constant', constant_values=False)
+                    clear = free.copy()
+                    for dy in range(-cr, cr + 1):
+                        for dx in range(-cr, cr + 1):
+                            if math.hypot(dx, dy) * res <= float(coverage_clearance):
+                                clear &= cpad[cr + dy:cr + dy + h, cr + dx:cr + dx + w]
+                    eroded = cov_mask & clear
+                    if np.any(eroded):
+                        cov_mask = eroded
+                        bin_cells = (float(coverage.size) / res) ** 2
+                        min_cells = max(1, int(math.ceil(0.30 * bin_cells)))
+            ay, ax = np.nonzero(cov_mask)
+            coverage.register(ox+(ax+.5)*res, oy+(ay+.5)*res, min_cells=min_cells)
             if coverage.stats()['complete']:return None, '全部已发现区域已独立经过两遍'
-        ys, xs = np.nonzero(distance * res >= self.min_travel)
+        goal_mask = distance * res >= self.min_travel
+        if coverage is not None and coverage_clearance and coverage_clearance > radius:
+            cov_goal_mask = goal_mask & cov_mask
+            if np.any(cov_goal_mask):
+                goal_mask = cov_goal_mask
+        ys, xs = np.nonzero(goal_mask)
         if not len(xs):
             return None, '连通空地过小，没有足够距离的巡航点'
         wx, wy = ox + (xs + .5) * res, oy + (ys + .5) * res
@@ -99,6 +120,10 @@ class CruisePlanner(object):
         eligible = novelty >= self.spacing
         if coverage is not None:
             eligible &= np.array([coverage.key(x,y)!=coverage.current for x,y in zip(wx,wy)])
+            if coverage_clearance and coverage_clearance > radius and coverage.required:
+                req_mask = np.array([coverage.key(x, y) in coverage.required for x, y in zip(wx, wy)])
+                if np.any(eligible & req_mask):
+                    eligible &= req_mask
         if not np.any(eligible):
             return None, '本轮可达空地区域已访问或已跳过'
         # Prefer coverage with a capped travel penalty, rather than repeatedly
@@ -112,7 +137,7 @@ class CruisePlanner(object):
                                for x,y in zip(wx,wy)])
         score[~eligible] = -np.inf
         # Bound oriented checks on the Nano; no full SE(2) search here.
-        for index in np.argsort(-score, kind='stable')[:256]:
+        for index in np.argsort(-score, kind='mergesort')[:256]:
             if not eligible[index]:
                 break
             x, y = float(wx[index]), float(wy[index])
