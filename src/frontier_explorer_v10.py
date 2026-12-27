@@ -241,6 +241,7 @@ class FrontierExplorerV10(object):
         self.odom = None
         self._odom_wall = None
         self._odom_capture = self._wheel_pose = None
+        self._odom_lock = threading.Lock()
         self.state = self.ST_IDLE
         self.finished = False
 
@@ -390,7 +391,8 @@ class FrontierExplorerV10(object):
         return True
 
     def _odom_cb(self, msg):
-        with self._run_lock:
+        lock = getattr(self, '_odom_lock', None) or self._run_lock
+        with lock:
             try:
                 stamp, pose = wheel_odom_sample(msg, rospy.Time.now().to_sec(), time.monotonic(),
                                                 .30, self.odom_frame, self.base_frame.lstrip('/'))
@@ -402,7 +404,8 @@ class FrontierExplorerV10(object):
                 self._wheel_pose = pose
 
     def _measured_wheel_pose(self):
-        with self._run_lock:
+        lock = getattr(self, '_odom_lock', None) or self._run_lock
+        with lock:
             p = self._wheel_pose
             return p[:3] if p is not None and 0 <= time.monotonic()-p[3] <= .30 else None
 

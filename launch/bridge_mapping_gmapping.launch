@@ -33,11 +33,11 @@
     <param name="base_frame" value="base_link" />
     <param name="odom_frame" value="odom" />
     <param name="map_frame" value="map" />
-    <!-- 地图范围 ±50m、分辨率 0.05m，与历史 home_map 一致 -->
-    <param name="xmin" value="-50.0" />
-    <param name="ymin" value="-50.0" />
-    <param name="xmax" value="50.0" />
-    <param name="ymax" value="50.0" />
+    <!-- 地图初始范围 ±15m（30×30m=900㎡，gmapping 超界会自动扩展），600×600 栅格比 ±50m(400万格) 快 11 倍，避免 Jetson Nano /map 反序列化阻塞 /odom -->
+    <param name="xmin" value="-15.0" />
+    <param name="ymin" value="-15.0" />
+    <param name="xmax" value="15.0" />
+    <param name="ymax" value="15.0" />
     <param name="delta" value="0.05" />
     <!-- Jetson Nano 4GB 降配：粒子数由默认 30 收紧、地图更新放慢 -->
     <param name="particles" value="30" />
