@@ -191,10 +191,15 @@ class PatrolAndMappingV10829Tests(unittest.TestCase):
         n._latest_grid = _make_two_room_grid()
         n.patrol_dwell = 0.0
         n.patrol_route_max_points = 5
-        n._load_semantic_map = lambda: {
-            'refrigerator_1': {'class': 'refrigerator', 'x': 5.2, 'y': 3.0, 'obs': 4}
+        n._read_semantic_map = lambda: {
+            '_meta': {'projection_version': 'v10.7.0'},
+            'refrigerator': [{'x': 5.2, 'y': 3.0, 'obs_count': 8, 'verified': True}],
+            'couch': [{'x': 1.2, 'y': 2.5, 'obs_count': 4, 'verified': False}],
         }
         n._s_to_map = lambda x, y: (x, y)
+        anchors = n._collect_semantic_anchors_map()
+        self.assertEqual(len(anchors), 2)
+        self.assertEqual(set(a['class'] for a in anchors), {'refrigerator', 'couch'})
 
         def _arrive(x, y, yaw, **kw):
             n.robot_pose.update(x=x, y=y, yaw=yaw)

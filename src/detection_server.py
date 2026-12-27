@@ -253,8 +253,10 @@ class DetectionServer(object):
 
         # ---- 各模型置信度 ----
         self.conf_coco = float(rospy.get_param('~conf_coco', rospy.get_param('~conf_threshold', 0.50)))
-        self.conf_fire = float(rospy.get_param('~conf_fire', 0.25))
+        self.conf_fire = float(rospy.get_param('~conf_fire', 0.55))
         self.conf_fall = float(rospy.get_param('~conf_fall', 0.35))
+        # v10.8.30: minimum bbox area ratio for fire/smoke to suppress tiny distant glare specks
+        self.fire_min_box_ratio = float(rospy.get_param('~fire_min_box_ratio', 0.003))
 
         # ---- 摔倒与火灾时序确认参数 ----
         self.fall = FallDetector(
@@ -825,6 +827,8 @@ class DetectionServer(object):
 
     def _parse_boxes(self, kind, model, result, annotated, detections, det_id, frame_id=None):
         raw_items = []
+        img_area = float(max(1, annotated.shape[0] * annotated.shape[1]))
+        min_fire_ratio = float(getattr(self, 'fire_min_box_ratio', 0.003))
         if result.boxes is not None:
             for box in result.boxes:
                 cls = int(box.cls[0].item())
@@ -833,6 +837,9 @@ class DetectionServer(object):
                 x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
                 if kind == 'fire':
                     label = _norm_fire_label(raw_label)
+                    box_ratio = max(0, x2 - x1) * max(0, y2 - y1) / img_area
+                    if box_ratio < min_fire_ratio:
+                        continue
                 else:
                     label = str(raw_label).lower().strip()
                 raw_items.append((label, c, x1, y1, x2, y2))

@@ -4695,24 +4695,37 @@ class TcpControlServer(object):
             self.cmd_vel_pub.publish(Twist())
 
     def _collect_semantic_anchors_map(self):
-        """Return semantic objects in map frame for PatrolRoutePlanner risk weighting."""
+        """Return semantic objects in map frame for PatrolRoutePlanner risk weighting.
+
+        Supports both production semantic_mapper.py schema ({category: [entry, ...]})
+        and flat dict entries ({key: {'class': ..., 'x': ..., 'y': ...}}).
+        """
         out = []
         try:
             self._load_nav_origin()
-            smap = self._load_semantic_map()
+            reader = getattr(self, '_read_semantic_map', None) or getattr(self, '_load_semantic_map', None)
+            smap = reader() if reader is not None else None
             if not isinstance(smap, dict):
                 return out
-            for k, entry in smap.items():
-                if k.startswith('_') or not isinstance(entry, dict):
+            min_obs = max(1, int(getattr(self, 'patrol_min_obs', 2)))
+            for k, val in smap.items():
+                if k.startswith('_'):
                     continue
-                cls = str(entry.get('class', '')).lower().strip()
-                if not cls or 'x' not in entry or 'y' not in entry:
-                    continue
-                sx, sy = float(entry['x']), float(entry['y'])
-                if not (math.isfinite(sx) and math.isfinite(sy)):
-                    continue
-                mx, my = self._s_to_map(sx, sy)
-                out.append({'class': cls, 'x': mx, 'y': my, 'obs': int(entry.get('obs', 1))})
+                entries = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    cls = str(entry.get('class', entry.get('label', k))).lower().strip()
+                    if not cls or 'x' not in entry or 'y' not in entry:
+                        continue
+                    obs_n = int(entry.get('obs_count', entry.get('obs', 1)) or 1)
+                    if obs_n < min_obs and not entry.get('verified', False):
+                        continue
+                    sx, sy = float(entry['x']), float(entry['y'])
+                    if not (math.isfinite(sx) and math.isfinite(sy)):
+                        continue
+                    mx, my = self._s_to_map(sx, sy)
+                    out.append({'class': cls, 'x': mx, 'y': my, 'obs': obs_n})
         except Exception:
             pass
         return out

@@ -96,7 +96,9 @@
     <param name="model_fire" value="$(find limo_home_guard)/models/fire/best.pt" />
     <param name="model_fall" value="$(find limo_home_guard)/models/fall/yolov8n-pose.pt" />
     <param name="conf_coco" value="0.5" />
-    <param name="conf_fire" value="0.25" />
+    <param name="conf_fire" value="0.55" />
+    <param name="fire_confirm_frames" value="2" />
+    <param name="fire_min_box_ratio" value="0.003" />
     <param name="conf_fall" value="0.35" />
     <param name="fall_trunk_angle" value="30.0" />
     <param name="fall_box_ratio" value="1.15" />

@@ -1,7 +1,7 @@
-# v10.8.2: conservative speed for indoor narrow passages; original polygon unchanged.
+# v10.8.30: balanced indoor speed (0.18 m/s within 0.20 m/s safety gate cap); original polygon unchanged.
 TebLocalPlannerROS:
-  max_vel_x: 0.04
-  max_vel_theta: 0.35
+  max_vel_x: 0.18
+  max_vel_theta: 0.55
   min_obstacle_dist: 0.025
   inflation_dist: 0.16
   dynamic_obstacle_inflation_dist: 0.16
