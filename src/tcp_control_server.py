@@ -311,9 +311,9 @@ def coarse_close_enough(nav_ok, robot_obj_dist, reached_radius=1.2):
 
 
 def runtime_tuning_payload(aggressive):
-    """/detection/runtime 下发参数：搜索/对接期激进(每2帧、阈值0.40)，结束恢复(每15帧、0.50)。"""
+    """/detection/runtime 下发参数：搜索/对接期每帧更新(detect_interval=1、阈值0.40)，结束恢复(每15帧、0.50)。"""
     if aggressive:
-        return {"detect_interval": 2, "conf_coco": 0.40}
+        return {"detect_interval": 1, "conf_coco": 0.40}
     return {"detect_interval": 15, "conf_coco": 0.50}
 
 
@@ -3603,6 +3603,28 @@ class TcpControlServer(object):
         rospy.loginfo('[观察点10821] %s', json.dumps(diag, ensure_ascii=False))
         return goals
 
+    def _try_midtask_relocalize(self, context_tag='nav'):
+        """v10.8.35: Bounded in-place global self-relocalization when AMCL diverges
+        or live scan-map consistency breaks mid-task (e.g. unmapped hazard bin or
+        kidnapped robot), provided laser safety health remains OK."""
+        if (self._cancelled() or not self._health_ok()
+                or not getattr(self, 'reloc_spin_enabled', True)
+                or getattr(self, 'localization', 'amcl') != 'amcl'
+                or getattr(self, 'reloc_mode', 'origin') == 'origin'):
+            return False, '当前模式不支持任务中自动重定位'
+        rospy.logwarn('[自恢复10835] %s 中途定位失效或激光-地图错位，触发原地重定位自恢复…', context_tag)
+        self._cancel_goals()
+        self._publish_zero_vel()
+        self._clear_costmaps()
+        self.reloc_quality = 'poor'
+        ok, msg = self._relocalize_spin()
+        if ok and self._pose_fresh():
+            self._clear_costmaps()
+            rospy.loginfo('[自恢复10835] %s 原地重定位恢复成功，继续任务 (%s)', context_tag, msg)
+            return True, msg
+        rospy.logerr('[自恢复10835] %s 原地重定位恢复失败: %s', context_tag, msg)
+        return False, msg
+
     def _navigate_object_region(self, x, y, entry, target_cats):
         self._last_object_view = None
         pref = self.coarse_standoff
@@ -3610,25 +3632,44 @@ class TcpControlServer(object):
             vm = adaptive_furniture_view_max(target_cats, self.servo_hfov)
             if vm > 0.70:
                 pref = max(pref, vm + 0.25)
-        goals = (self._object_approach_goals(x, y, entry, preferred=pref)
-                 if pref != self.coarse_standoff else self._object_approach_goals(x, y, entry))
-        if not goals:
-            return 'FAILED', '目标附近没有已知可达的观察位置：%s' % getattr(self, '_approach_diagnostic', {}).get('reason', 'pose_not_fresh')
         end = time.monotonic() + self.nav_goal_timeout
         result = ('FAILED', '目标区域不可达')
-        prev_attempts = getattr(self, '_region_goal_attempts', None)
-        self._region_goal_attempts = 2 if len(goals) > 1 else 3
-        try:
-            for i, (gx, gy, yaw) in enumerate(goals):
-                if self._cancelled() or time.monotonic() >= end:
-                    break
-                budget = max(.01, (end-time.monotonic()) / (len(goals)-i))
-                self._last_object_view = (gx, gy, yaw)
-                result = self._send_coarse_goal_and_wait(gx, gy, yaw, target_cats, timeout=budget)
-                if result[0] in ('ARRIVED', 'HANDOFF') or self._cancelled():
-                    return result
-        finally:
-            self._region_goal_attempts = prev_attempts
+        mid_reloc_used = 0
+        max_mid_reloc = 2
+        while not self._cancelled() and time.monotonic() < end:
+            goals = (self._object_approach_goals(x, y, entry, preferred=pref)
+                     if pref != self.coarse_standoff else self._object_approach_goals(x, y, entry))
+            if not goals:
+                if (mid_reloc_used < max_mid_reloc and not self._pose_fresh()
+                        and self._health_ok()):
+                    mid_reloc_used += 1
+                    rok, _ = self._try_midtask_relocalize('nav')
+                    if rok:
+                        continue
+                return 'FAILED', '目标附近没有已知可达的观察位置：%s' % getattr(self, '_approach_diagnostic', {}).get('reason', 'pose_not_fresh')
+            prev_attempts = getattr(self, '_region_goal_attempts', None)
+            self._region_goal_attempts = 2 if len(goals) > 1 else 3
+            replan = False
+            try:
+                for i, (gx, gy, yaw) in enumerate(goals):
+                    if self._cancelled() or time.monotonic() >= end:
+                        break
+                    budget = max(.01, (end-time.monotonic()) / (len(goals)-i))
+                    self._last_object_view = (gx, gy, yaw)
+                    result = self._send_coarse_goal_and_wait(gx, gy, yaw, target_cats, timeout=budget)
+                    if result[0] in ('ARRIVED', 'HANDOFF') or self._cancelled():
+                        return result
+                    if result[0] == 'RELOC_NEEDED' and mid_reloc_used < max_mid_reloc and self._health_ok():
+                        mid_reloc_used += 1
+                        rok, rmsg = self._try_midtask_relocalize('nav')
+                        if rok:
+                            replan = True
+                            break
+                        return 'FAILED', '中途重定位恢复失败：%s' % rmsg
+            finally:
+                self._region_goal_attempts = prev_attempts
+            if not replan:
+                return result
         return result
 
     def _retry_object_views(self, x, y, entry, label, target_cats):
@@ -3688,7 +3729,7 @@ class TcpControlServer(object):
                 return 'TIMEOUT', '粗导航时限耗尽'
             self._obstacle_blocked = False
             status, detail = self._send_coarse_goal_once(x,y,yaw,target_cats,max(.01,end-time.monotonic()))
-            if status in ('ARRIVED','HANDOFF') or self._cancelled() or not self._health_ok() or not self._pose_fresh():
+            if status in ('ARRIVED','HANDOFF','RELOC_NEEDED') or self._cancelled() or not self._health_ok() or not self._pose_fresh():
                 return status, detail
             if time.monotonic()>=end:return 'TIMEOUT',detail
             lock = self._retreat_advice.forward_lock(time.monotonic())
@@ -3731,6 +3772,8 @@ class TcpControlServer(object):
         from task_progress import GoalProgress
         progress = GoalProgress((x, y, yaw))
         ok = False
+        last_sm_check = time.monotonic()
+        sm_mismatch_streak = 0
         while waited < deadline:
             if self._cancelled() and not self._nav_blocked.is_set():
                 self.move_base_client.cancel_goal()
@@ -3742,10 +3785,38 @@ class TcpControlServer(object):
             if self._nav_blocked.is_set():
                 self.move_base_client.cancel_goal()
                 return "BLOCKED", self._blocked_reason or "BLOCKED"
-            if not self._pose_fresh() or not self._health_ok():
+            if not self._health_ok():
                 self.move_base_client.cancel_goal()
                 self.cmd_vel_pub.publish(Twist())
                 return 'FAILED', '定位或激光健康失效，已取消粗导航目标'
+            if not self._pose_fresh():
+                self.move_base_client.cancel_goal()
+                self.cmd_vel_pub.publish(Twist())
+                if (getattr(self, 'localization', 'amcl') == 'amcl'
+                        and getattr(self, 'reloc_mode', 'origin') != 'origin'
+                        and getattr(self, 'reloc_spin_enabled', True)):
+                    return 'RELOC_NEEDED', '定位协方差发散，需原地重定位恢复'
+                return 'FAILED', '定位或激光健康失效，已取消粗导航目标'
+            # v10.8.35: Lightweight periodic scan-map kidnap monitor (2 consecutive misses)
+            now_m = time.monotonic()
+            if (now_m - last_sm_check >= 2.5
+                    and getattr(self, 'scan_map_check_enabled', True)
+                    and getattr(self, 'localization', 'amcl') == 'amcl'
+                    and getattr(self, 'reloc_mode', 'origin') != 'origin'
+                    and getattr(self, 'reloc_spin_enabled', True)
+                    and getattr(self, '_latest_scan', None) is not None
+                    and getattr(self, '_latest_grid', None) is not None):
+                last_sm_check = now_m
+                sm_ok, sm_detail = self._scan_map_gate()
+                if sm_ok:
+                    sm_mismatch_streak = 0
+                elif '扫描过期' not in sm_detail and '等待新鲜' not in sm_detail:
+                    sm_mismatch_streak += 1
+                    if sm_mismatch_streak >= 2:
+                        self.move_base_client.cancel_goal()
+                        self.cmd_vel_pub.publish(Twist())
+                        rospy.logwarn('[自恢复10835] 粗导航中途连续2次激光-地图失配(%s)，判定疑似绑架', sm_detail)
+                        return 'RELOC_NEEDED', '激光与地图连续失配，触发重定位恢复'
             # 途中看到目标即切伺服（每 1s 轮询一次，不破坏 BLOCKED 响应）；
             # 换位重试期须先离开刚失败的位置 >=0.45m，避免原地瞬切回同一点死循环。
             origin = getattr(self, '_handoff_block_origin', None)
@@ -4829,16 +4900,29 @@ class TcpControlServer(object):
 
         reached = 0
         failed = 0
+        patrol_reloc_used = 0
         for idx, wp in enumerate(route):
             if self._cancelled():
                 break
             if time.monotonic() >= deadline:
                 break
             if not self._wait_patrol_pose_and_health(deadline, max_wait=2.5):
-                rospy.logerr('[巡航10832] 巡航中止诊断: health=%s pose_fresh=%s diag=%s cov=%s',
-                             self._health_ok(), self._pose_fresh(),
-                             self._localization_diagnostic(), self.pose_cov)
-                raise RuntimeError('巡航定位或激光健康失效，已停止')
+                if (patrol_reloc_used < 2 and self._health_ok()
+                        and not self._pose_fresh()):
+                    patrol_reloc_used += 1
+                    rok, _ = self._try_midtask_relocalize('patrol')
+                    if rok and self._wait_patrol_pose_and_health(deadline, max_wait=2.0):
+                        pass
+                    else:
+                        rospy.logerr('[巡航10832] 巡航中止诊断: health=%s pose_fresh=%s diag=%s cov=%s',
+                                     self._health_ok(), self._pose_fresh(),
+                                     self._localization_diagnostic(), self.pose_cov)
+                        raise RuntimeError('巡航定位或激光健康失效，已停止')
+                else:
+                    rospy.logerr('[巡航10832] 巡航中止诊断: health=%s pose_fresh=%s diag=%s cov=%s',
+                                 self._health_ok(), self._pose_fresh(),
+                                 self._localization_diagnostic(), self.pose_cov)
+                    raise RuntimeError('巡航定位或激光健康失效，已停止')
             label = wp.get('label', '巡航点%d' % (idx + 1))
             self._push_json({
                 'type': 'patrol', 'state': 'navigating', 'mode': 'risk_patrol',
@@ -4849,6 +4933,14 @@ class TcpControlServer(object):
             ok, detail = self._send_goal_and_wait(
                 wp['x'], wp['y'], wp['yaw'],
                 timeout=min(self.nav_goal_timeout, max(0.01, deadline - time.monotonic())))
+            if (not ok and not self._cancelled() and patrol_reloc_used < 2
+                    and self._health_ok() and not self._pose_fresh()):
+                patrol_reloc_used += 1
+                rok, _ = self._try_midtask_relocalize('patrol')
+                if rok and not self._cancelled() and time.monotonic() < deadline:
+                    ok, detail = self._send_goal_and_wait(
+                        wp['x'], wp['y'], wp['yaw'],
+                        timeout=min(self.nav_goal_timeout, max(0.01, deadline - time.monotonic())))
             if self._cancelled():
                 break
             if ok and (not self._pose_fresh() or self._pose_dist_to(wp['x'], wp['y']) > 0.45):

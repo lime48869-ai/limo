@@ -487,7 +487,8 @@ class CmdVelSafetyGate(object):
             automatic = source in ('nav', 'explore', 'recovery')
             already_locked = self.contact_guard.block_pose is not None
             contact = self.contact_guard.check(out.linear.x if automatic else 0., odom,
-                (self.health or {}).get('near_forward_x'), now, (self.health or {}).get('scan_stamp'))
+                (self.health or {}).get('near_forward_x'), now, (self.health or {}).get('scan_stamp'),
+                odom_stamp=self._odom_stamp)
             if not already_locked and contact == 'forward_response_low':
                 expected, measured = self.contact_guard.trigger_response
                 rospy.logwarn('[防推物10827] source=%s 前进锁触发 指令累计=%.3fm 里程计前向进展=%.3fm',

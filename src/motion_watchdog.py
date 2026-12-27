@@ -113,11 +113,11 @@ class ForwardContactGuard:
         self.previous = self.near_anchor = None
         self.expected = self.measured = 0.
 
-    def check(self, speed, pose, near_x, now, scan_stamp=None):
+    def check(self, speed, pose, near_x, now, scan_stamp=None, odom_stamp=None):
         fresh = pose is not None and 0 <= now-pose[3] <= .3
         if self.block_pose is not None and fresh:
             previous = self.lock_last
-            if (previous is None or not 0 <= pose[3]-previous[3] <= .5
+            if (previous is None or not 0 <= pose[3]-previous[3] <= 1.0
                     or math.hypot(pose[0]-previous[0], pose[1]-previous[1]) > .10
                     or abs(angle_delta(pose[2], previous[2])) > .25):
                 # Odometry discontinuities cannot provide evidence of retreat.
@@ -137,19 +137,25 @@ class ForwardContactGuard:
             self.expected = self.measured = 0.
             self.near_anchor = None
             return ''
-        self.previous = (now, speed, pose)
+        self.previous = (now, speed, pose, odom_stamp)
         if previous:
-            last_time, last_speed, old = previous
+            last_time, last_speed, old, last_odom_stamp = previous
             dt = now-last_time
+            if (odom_stamp is not None and last_odom_stamp is not None
+                    and math.isfinite(odom_stamp) and math.isfinite(last_odom_stamp)):
+                dt_phys = odom_stamp - last_odom_stamp
+            else:
+                dt_phys = dt
             dx, dy = pose[0]-old[0], pose[1]-old[1]
-            if (not 0 <= dt <= .4 or math.hypot(dx, dy) > .10 or
+            if (not 0 <= dt <= .4 or not 0 <= dt_phys <= .4
+                    or math.hypot(dx, dy) > .10 or
                     abs(angle_delta(pose[2], old[2])) > .25 or speed < 0):
                 self.expected = self.measured = 0.
                 self.near_anchor = None
-            else:
+            elif dt_phys > 0. or odom_stamp is None:
                 if last_speed > 0:
                     self.last_forward = now
-                    self.expected += last_speed*dt
+                    self.expected += last_speed*dt_phys
                 # Wheel feedback often arrives after a one-tick visual command.
                 # Attribute the signed displacement to the same command window.
                 if self.expected and self.last_forward is not None and now-self.last_forward <= .30:
