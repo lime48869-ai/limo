@@ -60,8 +60,9 @@ class RetreatAdvice:
         return result
 
 class Coverage:
-    def __init__(self, size=.5):
-        self.size = size
+    def __init__(self, size=.5, required_passes=2):
+        self.size = float(size)
+        self.required_passes = max(1, int(required_passes))
         self.counts = {}
         self.required = set()
         self.current = None
@@ -86,7 +87,7 @@ class Coverage:
         k = self.key(x,y)
         if k != self.current:
             if k not in self.last_entry or self.travel-self.last_entry[k] >= 1.0:
-                self.counts[k] = min(2, self.counts.get(k,0)+1)
+                self.counts[k] = min(self.required_passes, self.counts.get(k,0)+1)
                 self.last_entry[k] = self.travel
             self.current = k
 
@@ -105,7 +106,7 @@ class Coverage:
             self.required.update(counts.keys())
 
     def stats(self):
-        pending = sum(self.counts.get(k,0)<2 for k in self.required)
+        pending = sum(self.counts.get(k,0)<self.required_passes for k in self.required)
         return {'regions':len(self.required), 'pending':pending,
                 'complete':bool(self.required) and pending==0}
 

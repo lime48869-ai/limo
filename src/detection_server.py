@@ -176,6 +176,49 @@ class FallDetector(object):
         return results
 
 
+class TemporalHazardFilter(object):
+    """Consecutive-frame temporal confirmation filter for fire/smoke alerts.
+
+    Prevents single-frame glare/false-positive alarm sirens while preserving
+    sub-second alert latency on genuine persistent hazards.
+    """
+
+    def __init__(self, confirm_frames=2, recover_frames=4):
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.recover_frames = max(1, int(recover_frames))
+        self.hits = {}
+        self.misses = {}
+        self.active = {}
+        self.last_frame_id = None
+
+    def reset(self):
+        self.hits.clear()
+        self.misses.clear()
+        self.active.clear()
+        self.last_frame_id = None
+
+    def update(self, seen_labels, frame_id=None):
+        """Update filter for one fresh frame; return set of confirmed active labels."""
+        if frame_id is not None:
+            if self.last_frame_id is not None and frame_id <= self.last_frame_id:
+                return set(k for k, v in self.active.items() if v)
+            self.last_frame_id = frame_id
+        present = set(str(lbl).lower().strip() for lbl in (seen_labels or ()))
+        tracked = set(self.hits.keys()) | set(self.active.keys()) | present
+        for lbl in tracked:
+            if lbl in present:
+                self.hits[lbl] = self.hits.get(lbl, 0) + 1
+                self.misses[lbl] = 0
+                if self.hits[lbl] >= self.confirm_frames:
+                    self.active[lbl] = True
+            else:
+                self.hits[lbl] = 0
+                self.misses[lbl] = self.misses.get(lbl, 0) + 1
+                if self.misses[lbl] >= self.recover_frames:
+                    self.active[lbl] = False
+        return set(k for k, v in self.active.items() if v)
+
+
 class DetectionServer(object):
     def __init__(self):
         rospy.init_node('detection_server', anonymous=False)
@@ -213,13 +256,20 @@ class DetectionServer(object):
         self.conf_fire = float(rospy.get_param('~conf_fire', 0.25))
         self.conf_fall = float(rospy.get_param('~conf_fall', 0.35))
 
-        # ---- 摔倒判定参数 ----
+        # ---- 摔倒与火灾时序确认参数 ----
         self.fall = FallDetector(
             trunk_angle=float(rospy.get_param('~fall_trunk_angle', 30.0)),
             box_ratio=float(rospy.get_param('~fall_box_ratio', 1.15)),
             confirm_frames=int(rospy.get_param('~fall_confirm_frames', 3)),
             kp_conf=float(rospy.get_param('~fall_kp_conf', 0.30)),
         )
+        self.hazard_filter = TemporalHazardFilter(
+            confirm_frames=int(rospy.get_param('~fire_confirm_frames', 2)),
+            recover_frames=int(rospy.get_param('~fire_recover_frames', 4)),
+        )
+        self._danger_push_event = threading.Event()
+        self.save_normal_interval_sec = float(rospy.get_param('~save_normal_interval_sec', 15.0))
+        self._last_normal_save = 0.0
 
         self._last_alert_time = {}
         os.makedirs(self.save_dir, exist_ok=True)
@@ -399,6 +449,8 @@ class DetectionServer(object):
             self.model_set = ms
             self.model_generation += 1
             self.fall.reset()
+            if getattr(self, 'hazard_filter', None) is not None:
+                self.hazard_filter.reset()
             self._clear_detection_cache()
         rospy.loginfo("[检测] 模型集切换为 %s，加载 %d 个模型: %s",
                       ms, len(new_models),
@@ -538,6 +590,8 @@ class DetectionServer(object):
             self._capture_epoch += 1
             self._clear_detection_cache()
             self.fall.reset()
+            if getattr(self, 'hazard_filter', None) is not None:
+                self.hazard_filter.reset()
 
     def _record_capture(self, frame, stamp, received):
         with self.frame_lock:
@@ -589,6 +643,8 @@ class DetectionServer(object):
                 return self.latest_annotated.copy(), copy.deepcopy(self.latest_detections), dict(meta)
             self._clear_detection_cache()
             self.fall.reset()
+            if getattr(self, 'hazard_filter', None) is not None:
+                self.hazard_filter.reset()
             frame, meta = snapshot
             return frame, [], meta
 
@@ -690,10 +746,14 @@ class DetectionServer(object):
                 # 拒绝旧结果，也不能让旧推理累加到新 pending 状态。
                 if meta['model_generation'] == self.model_generation:
                     self.fall.reset()
+                    if getattr(self, 'hazard_filter', None) is not None:
+                        self.hazard_filter.reset()
                 return False
             data = self._json_result(annotated, detections, meta)
             if data['capture_age_sec'] > self.max_capture_age_sec:
                 self.fall.reset()
+                if getattr(self, 'hazard_filter', None) is not None:
+                    self.hazard_filter.reset()
                 return False
             archive = getattr(self, 'evidence_archive', None)
             if archive is not None:
@@ -715,6 +775,10 @@ class DetectionServer(object):
                 self.detection_pub.publish(String(data=json.dumps(data, ensure_ascii=False)))
                 rospy.loginfo_throttle(10, '[检测10810] 发布 frame=%s age=%.3f labels=%s',
                     meta['frame_id'], data['capture_age_sec'], [d.get('label') for d in detections])
+                if any(d.get('danger') for d in detections):
+                    ev = getattr(self, '_danger_push_event', None)
+                    if ev is not None:
+                        ev.set()
                 self.publish_alerts(detections)
             except Exception as e:
                 rospy.logwarn_throttle(5, "发布检测结果失败: %s", str(e))
@@ -754,23 +818,36 @@ class DetectionServer(object):
                 det_id = self._parse_pose(result, annotated, detections, det_id,
                                           fall_detector=fall_detector, frame_id=frame_id)
             else:
-                det_id = self._parse_boxes(kind, model, result, annotated, detections, det_id)
+                det_id = self._parse_boxes(kind, model, result, annotated, detections, det_id,
+                                           frame_id=frame_id)
 
         return annotated, detections
 
-    def _parse_boxes(self, kind, model, result, annotated, detections, det_id):
-        if result.boxes is None:
-            return det_id
-        for box in result.boxes:
-            cls = int(box.cls[0].item())
-            c = float(box.conf[0].item())
-            raw_label = model.names.get(cls, str(cls)) if isinstance(model.names, dict) else model.names[cls]
-            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-            if kind == 'fire':
-                label = _norm_fire_label(raw_label)
+    def _parse_boxes(self, kind, model, result, annotated, detections, det_id, frame_id=None):
+        raw_items = []
+        if result.boxes is not None:
+            for box in result.boxes:
+                cls = int(box.cls[0].item())
+                c = float(box.conf[0].item())
+                raw_label = model.names.get(cls, str(cls)) if isinstance(model.names, dict) else model.names[cls]
+                x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                if kind == 'fire':
+                    label = _norm_fire_label(raw_label)
+                else:
+                    label = str(raw_label).lower().strip()
+                raw_items.append((label, c, x1, y1, x2, y2))
+
+        confirmed_fire = None
+        if kind == 'fire' and getattr(self, 'hazard_filter', None) is not None:
+            seen_danger = [lbl for lbl, _, _, _, _, _ in raw_items if self.is_danger(lbl)]
+            confirmed_fire = self.hazard_filter.update(seen_danger, frame_id=frame_id)
+
+        for label, c, x1, y1, x2, y2 in raw_items:
+            raw_danger = self.is_danger(label)
+            if kind == 'fire' and confirmed_fire is not None and raw_danger:
+                danger = label in confirmed_fire
             else:
-                label = str(raw_label).lower().strip()
-            danger = self.is_danger(label)
+                danger = raw_danger
             det_id += 1
             detections.append({
                 "id": det_id, "label": label, "confidence": round(c, 2),
@@ -886,8 +963,14 @@ class DetectionServer(object):
                         time.sleep(0.05)
                         continue
                     annotated, detections, meta = snapshot
-                    filename = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3] + ".jpg"
-                    cv2.imwrite(os.path.join(self.save_dir, filename), annotated)
+                    has_danger = any(d.get('danger') for d in detections)
+                    now_s = time.monotonic()
+                    if has_danger or (now_s - getattr(self, '_last_normal_save', 0.0)
+                                      >= getattr(self, 'save_normal_interval_sec', 15.0)):
+                        filename = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3] + ".jpg"
+                        cv2.imwrite(os.path.join(self.save_dir, filename), annotated)
+                        if not has_danger:
+                            self._last_normal_save = now_s
                     ok, jpg = cv2.imencode('.jpg', annotated,
                                            [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
                     if not ok:
@@ -906,7 +989,12 @@ class DetectionServer(object):
                     client.sendall(json_bytes)
                     client.sendall(struct.pack('!I', len(img_bytes)))
                     client.sendall(img_bytes)
-                    time.sleep(0.5)
+                    ev = getattr(self, '_danger_push_event', None)
+                    if ev is not None:
+                        ev.wait(0.5)
+                        ev.clear()
+                    else:
+                        time.sleep(0.5)
             except Exception as e:
                 rospy.logwarn("检测连接断开: %s", str(e))
             finally:

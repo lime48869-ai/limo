@@ -153,6 +153,12 @@ class FrontierExplorerV10(object):
         self.w_path_cost = float(rospy.get_param('~w_path_cost', 0.8))
         rospy.loginfo('[探索10816] 文件=%s；入口40/50cm；独立恢复通道+双向恢复', __file__)
         self.w_novelty = float(rospy.get_param('~w_novelty', 1.5))
+        # v10.8.29: ray-cast expected visibility information gain + heading continuity
+        self.info_gain_raycast = bool(rospy.get_param('~info_gain_raycast', True))
+        self.info_gain_range_m = float(rospy.get_param('~info_gain_range_m', 4.0))
+        self.w_heading = float(rospy.get_param('~w_heading', 0.35))
+        self.coverage_cell_size = float(rospy.get_param('~coverage_cell_size', 0.5))
+        self.required_coverage_passes = max(1, int(rospy.get_param('~required_coverage_passes', 2)))
 
         self.goal_timeout_base = float(rospy.get_param('~goal_timeout_base', 90.0))
         self.goal_timeout_per_meter = float(rospy.get_param('~goal_timeout_per_meter', 10.0))
@@ -249,7 +255,8 @@ class FrontierExplorerV10(object):
         self.consecutive_fail = 0      # 连续失败计数（>=3 触发强制逃逸选点）
         self.no_frontier_since = None  # 无可达前沿的起始时刻
         from task_progress import Coverage
-        self._coverage = Coverage()
+        self._coverage = Coverage(size=self.coverage_cell_size,
+                                  required_passes=self.required_coverage_passes)
         self._coverage_excluded = []
         self.coverage_clearance_m = float(rospy.get_param('~coverage_clearance_m', 0.32))
         self._breadcrumbs = []
@@ -1006,27 +1013,47 @@ class FrontierExplorerV10(object):
     # 纯逻辑：代价函数（离线可测）
     # ==================================================================
     @staticmethod
+    def raycast_info_gain(grid, gx, gy, width, height, res, max_range_m=4.0, num_rays=16):
+        """Estimate expected unknown-cell visibility gain from viewpoint (gx, gy).
+
+        Casts sparse 2D rays up to max_range_m, terminating on occupied cells
+        (>= 50) so unknown space behind real walls is not over-counted.
+        """
+        max_steps = max(2, int(round(float(max_range_m) / max(float(res), 1e-3))))
+        n_rays = max(8, int(num_rays))
+        seen_unknown = set()
+        for k in range(n_rays):
+            ang = 2.0 * math.pi * k / float(n_rays)
+            ca, sa = math.cos(ang), math.sin(ang)
+            for s in range(1, max_steps + 1):
+                nx = int(round(gx + ca * s))
+                ny = int(round(gy + sa * s))
+                if not (0 <= nx < width and 0 <= ny < height):
+                    break
+                val = int(grid[ny, nx])
+                if val >= 50:
+                    break
+                if val < 0:
+                    seen_unknown.add((nx, ny))
+        return len(seen_unknown)
+
+    @staticmethod
     def compute_cost(path_len_m, info_gain_norm, visited_penalty, fail_penalty,
                      novelty_m, novelty_ref_m=3.0,
-                     w_info_gain=1.0, w_path_cost=0.8, w_novelty=1.5):
+                     w_info_gain=1.0, w_path_cost=0.8, w_novelty=1.5,
+                     heading_diff_rad=0.0, w_heading=0.0):
         """
         计算前沿选择代价，【值越小越优】。
             cost = w_path_cost*路径长度  -  w_info_gain*信息增益归一
-                   -  w_novelty*(新颖度/novelty_ref)  +  重复访问惩罚  +  失败冷却惩罚
-        参数:
-            path_len_m:      BFS 路径长度（米），越大代价越高
-            info_gain_norm:  信息增益归一化值（0~1），越大代价越低（奖励）
-            visited_penalty: 重复访问惩罚（>=0）
-            fail_penalty:    失败冷却惩罚（>=0）
-            novelty_m:       距最近已访问点的距离（米），越大越新颖
-            novelty_ref_m:   新颖度归一参考距离（米）
-        返回:
-            float 代价（越小越优）
+                   -  w_novelty*(新颖度/novelty_ref)  +  w_heading*(|Δθ|/π)
+                   +  重复访问惩罚  +  失败冷却惩罚
         """
         novelty_norm = novelty_m / max(novelty_ref_m, 1e-6)
+        heading_pen = float(w_heading) * (abs(float(heading_diff_rad)) / math.pi)
         return (w_path_cost * path_len_m
                 - w_info_gain * info_gain_norm
                 - w_novelty * novelty_norm
+                + heading_pen
                 + visited_penalty
                 + fail_penalty)
 
@@ -1210,7 +1237,19 @@ class FrontierExplorerV10(object):
             cx = sum(c[0] for c in cells)/float(len(cells))
             cy = sum(c[1] for c in cells)/float(len(cells))
             view_yaw = math.atan2(cy-gy, cx-gx) if math.hypot(cx-gx,cy-gy)>1e-6 else math.atan2(wy-ry,wx-rx)
-            info_gain_norm = size / float(max_size)
+            size_norm = size / float(max_size)
+            if getattr(self, 'info_gain_raycast', False):
+                ig_raw = self.raycast_info_gain(
+                    grid, gx, gy, width, height, res,
+                    max_range_m=getattr(self, 'info_gain_range_m', 4.0))
+                # Normalize against a 2.5m-radius quarter-sector visibility reference
+                ig_ref = max(20.0, 0.25 * math.pi * ((getattr(self, 'info_gain_range_m', 4.0) / max(res, 1e-3)) ** 2) * 0.12)
+                ig_ray_norm = min(1.0, float(ig_raw) / ig_ref)
+                info_gain_norm = 0.65 * ig_ray_norm + 0.35 * size_norm
+            else:
+                info_gain_norm = size_norm
+            travel_yaw = math.atan2(wy - ry, wx - rx) if math.hypot(wy - ry, wx - rx) > 1e-4 else ryaw
+            heading_diff = math.atan2(math.sin(travel_yaw - ryaw), math.cos(travel_yaw - ryaw))
             # 选点和未进入口诊断共用三档净宽分类。
             opening_w = self.estimate_opening_width(grid, gx, gy, res)
             if self.reachability_check:
@@ -1237,7 +1276,9 @@ class FrontierExplorerV10(object):
                                          fail_penalty, novelty_m,
                                          w_info_gain=self.w_info_gain,
                                          w_path_cost=self.w_path_cost,
-                                         w_novelty=self.w_novelty)
+                                         w_novelty=self.w_novelty,
+                                         heading_diff_rad=heading_diff,
+                                         w_heading=getattr(self, 'w_heading', 0.0))
                 candidates.append({
                     'wx': wx, 'wy': wy, 'yaw': view_yaw,
                     'path_len_m': path_len_m,

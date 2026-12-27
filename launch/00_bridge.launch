@@ -13,6 +13,7 @@
               / map_only=v10.5 纯地图+到达后被动视觉激光双确认旧栈(一键回滚)。
               由 start_home_guard.sh 以 nav_mode:=$NAV_MODE 传入。 -->
   <arg name="nav_mode" default="visual_first" />
+  <arg name="patrol_mode" default="risk_patrol" />
 
   <!--
     ============================================================
@@ -138,8 +139,8 @@
     <param name="semantic_map" value="$(find limo_home_guard)/maps/semantic_map.json" />
     <param name="patrol_min_obs" value="2" />
     <param name="patrol_max_points" value="128" />
-    <param name="patrol_dwell" value="5.0" />
-    <param name="patrol_mode" value="cruise" />
+    <param name="patrol_dwell" value="6.0" />
+    <param name="patrol_mode" value="$(arg patrol_mode)" />
     <param name="cruise_max_seconds" value="1800.0" />
 
     <!-- 默认 global。可先尝试已保存原点附近的激光匹配初值；新扫描验收失败后进入全局重定位。 -->

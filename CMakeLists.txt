@@ -100,6 +100,9 @@ catkin_install_python(PROGRAMS
   src/motion_watchdog.py
   src/local_escape.py
   src/local_pose_seed.py
+  src/global_pose_seed.py
+  src/patrol_route_planner.py
+  src/patrol_scheduler.py
   src/entry_policy.py
   src/swept_retreat.py
   src/scan_alignment.py

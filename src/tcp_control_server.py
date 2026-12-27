@@ -708,9 +708,24 @@ class TcpControlServer(object):
         self.nav_lock_proc = threading.Lock()
         self.nav_ready = threading.Event()
 
-        # ---- 语义巡检线程 ----
+        # ---- 语义巡检线程 & 定时巡检调度器 (v10.8.29) ----
         self.patrol_thread = None
         self.patrol_stop_event = threading.Event()
+        self._patrol_alert_count = 0
+        self._last_alert_mono = 0.0
+        self.patrol_active_scan = bool(rospy.get_param('~patrol_active_scan', True))
+        self.patrol_vis_range_m = float(rospy.get_param('~patrol_vis_range_m', 2.6))
+        self.patrol_target_coverage = float(rospy.get_param('~patrol_target_coverage', 0.90))
+        self.patrol_route_max_points = int(rospy.get_param('~patrol_route_max_points', 12))
+        self.patrol_scheduler = None
+        try:
+            from patrol_scheduler import PatrolScheduler
+            sched_path = os.path.join(
+                os.path.dirname(self.semantic_map_path) or DEFAULT_LOG_DIR,
+                'patrol_schedule.json')
+            self.patrol_scheduler = PatrolScheduler(persist_path=sched_path)
+        except Exception as exc:
+            rospy.logwarn("[8889桥] 定时巡检调度器初始化失败: %s", str(exc))
 
         rospy.Timer(rospy.Duration(1.0), self._heartbeat)
         rospy.on_shutdown(self._cleanup_all)
@@ -4549,7 +4564,7 @@ class TcpControlServer(object):
     def start_patrol(self, mode=None):
         """v10.7.0：巡检同样走有界准入，忙时回 busy 而不是无限排队。"""
         mode = mode or rospy.get_param('~patrol_mode', 'cruise')
-        if mode not in ('cruise', 'semantic', 'auto'):
+        if mode not in ('cruise', 'semantic', 'auto', 'risk_patrol'):
             self._push_json({'type': 'patrol', 'state': 'error', 'message': '未知巡检模式'})
             return False
         return self._admit_task('patrol', lambda: self._patrol_worker(mode))
@@ -4577,6 +4592,9 @@ class TcpControlServer(object):
                 if not self._start_nav():
                     self._push_json({"type": "patrol", "state": "error",
                                      "message": "导航栈启动失败，请先完成建图"})
+                    return
+                if mode == 'risk_patrol':
+                    self._risk_patrol_points()
                     return
                 points = self._build_patrol_points() if mode != 'cruise' else []
                 if mode == 'cruise' or (mode == 'auto' and not points):
@@ -4609,6 +4627,206 @@ class TcpControlServer(object):
             self._set_detection_runtime(False)
             self.model_set_pub.publish(String(data='mapping'))
             self.patrol_active = False
+
+    def _patrol_active_scan(self, dwell_sec, deadline, spin_safe=True):
+        """Active safe panoramic hazard scan at a reached patrol vantage point.
+
+        When spin_clear is healthy and spin_safe is True, sweeps 4 viewing
+        sectors (+90 deg increments) with stationary observation pauses for
+        blur-free YOLO fire/fall inference. Immediately holds steady if an
+        alert fires so TCP 8888 streams crisp evidence paired with TCP 8889.
+        """
+        dwell = max(0.0, float(dwell_sec))
+        if dwell <= 0.0:
+            return
+        scan_start = time.monotonic()
+        end_t = min(deadline, scan_start + dwell)
+        use_spin = (bool(getattr(self, 'patrol_active_scan', True))
+                    and bool(spin_safe) and dwell >= 2.5)
+        if not use_spin:
+            while time.monotonic() < end_t and not self._cancelled():
+                self._wait_cancel(0.1)
+            return
+
+        # Divide dwell across up to 4 sectors: brief stationary hold + 90 deg turn
+        sectors = 4 if dwell >= 6.0 else 2
+        turn_wz = 0.45
+        step_angle = (2.0 * math.pi) / float(sectors)
+        turn_sec = min(step_angle / turn_wz, max(0.8, dwell / float(sectors * 2)))
+        hold_sec = max(0.6, (dwell / float(sectors)) - turn_sec)
+
+        for s_idx in range(sectors):
+            if self._cancelled() or time.monotonic() >= end_t:
+                break
+            # Stationary blur-free observation hold
+            self.cmd_vel_pub.publish(Twist())
+            h_end = min(end_t, time.monotonic() + hold_sec)
+            while time.monotonic() < h_end and not self._cancelled():
+                if getattr(self, '_last_alert_mono', 0.0) > scan_start:
+                    # Alert-hold lock: freeze camera on hazard for crisp 8888 snapshot
+                    a_end = min(deadline, time.monotonic() + 2.0)
+                    while time.monotonic() < a_end and not self._cancelled():
+                        self.cmd_vel_pub.publish(Twist())
+                        self._wait_cancel(0.1)
+                    return
+                self._wait_cancel(0.1)
+
+            if s_idx == sectors - 1 or self._cancelled() or time.monotonic() >= end_t:
+                break
+            # Verify live spin clearance before rotating to next viewing sector
+            with self._task_lock:
+                h_snap = dict(self._health or {})
+            if not (self._health_ok() and h_snap.get('spin_clear', False)):
+                continue
+            t_end = min(end_t, time.monotonic() + turn_sec)
+            while time.monotonic() < t_end and not self._cancelled():
+                if getattr(self, '_last_alert_mono', 0.0) > scan_start:
+                    self.cmd_vel_pub.publish(Twist())
+                    break
+                with self._task_lock:
+                    h_cur = dict(self._health or {})
+                if not (self._health_ok() and h_cur.get('spin_clear', False)):
+                    self.cmd_vel_pub.publish(Twist())
+                    break
+                tw = Twist()
+                tw.angular.z = turn_wz
+                self.cmd_vel_pub.publish(tw)
+                self._wait_cancel(0.1)
+            self.cmd_vel_pub.publish(Twist())
+
+    def _collect_semantic_anchors_map(self):
+        """Return semantic objects in map frame for PatrolRoutePlanner risk weighting."""
+        out = []
+        try:
+            self._load_nav_origin()
+            smap = self._load_semantic_map()
+            if not isinstance(smap, dict):
+                return out
+            for k, entry in smap.items():
+                if k.startswith('_') or not isinstance(entry, dict):
+                    continue
+                cls = str(entry.get('class', '')).lower().strip()
+                if not cls or 'x' not in entry or 'y' not in entry:
+                    continue
+                sx, sy = float(entry['x']), float(entry['y'])
+                if not (math.isfinite(sx) and math.isfinite(sy)):
+                    continue
+                mx, my = self._s_to_map(sx, sy)
+                out.append({'class': cls, 'x': mx, 'y': my, 'obs': int(entry.get('obs', 1))})
+        except Exception:
+            pass
+        return out
+
+    def _risk_patrol_points(self):
+        """v10.8.29: Risk-aware visibility set-cover + 2-opt TSP autonomous patrol.
+
+        Computes minimal-travel vantage points achieving >=90% visibility coverage
+        weighted by domestic hazard semantics, executes move_base legs with full
+        safety gating, and performs active panoramic fire/fall scanning at each
+        vantage point with real-time Flutter App status & alert reporting.
+        """
+        from patrol_route_planner import PatrolRoutePlanner
+        budget = float(rospy.get_param('~cruise_max_seconds', 600.0))
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError('cruise_max_seconds 必须为有限正数')
+        deadline = time.monotonic() + min(budget, 1800.0)
+        if not self._pose_fresh() or not self._health_ok():
+            raise RuntimeError('巡航定位或激光健康失效，已停止')
+        with self._grid_lock:
+            grid = self._latest_grid
+        if grid is None:
+            raise RuntimeError('未收到有效 /map，无法巡航')
+
+        pose = dict(self.robot_pose)
+        sem_anchors = self._collect_semantic_anchors_map()
+        planner = PatrolRoutePlanner(
+            vis_range_m=getattr(self, 'patrol_vis_range_m', 2.6),
+            target_coverage=getattr(self, 'patrol_target_coverage', 0.90),
+            max_points=min(getattr(self, 'patrol_route_max_points', 12),
+                           max(1, int(self.patrol_max_points))),
+        )
+        route, meta, reason = planner.plan_route(grid, pose, sem_anchors)
+        if not route:
+            rospy.logwarn('[巡航10829] 风险可视集覆盖规划无路线(%s)，回退基础空地巡航', reason)
+            self._cruise_points()
+            return
+
+        total = len(route)
+        self._patrol_alert_count = 0
+        self._switch_detection_model('patrol')
+        self._push_json({
+            'type': 'patrol', 'state': 'ready', 'mode': 'risk_patrol',
+            'total': total, 'index': 0,
+            'coverage_pct': meta.get('coverage_pct', 0.0),
+            'risk_coverage_pct': meta.get('risk_coverage_pct', 0.0),
+            'route_length_m': meta.get('route_length_m', 0.0),
+            'message': '风险感知巡航已规划 %d 个观测点（覆盖 %.0f%%，总长 %.1fm）' % (
+                total, meta.get('coverage_pct', 0.0), meta.get('route_length_m', 0.0)),
+        })
+        rospy.loginfo('[巡航10829] 规划完成: %d 点, 可视覆盖=%.1f%%, 风险覆盖=%.1f%%, 路线=%.2fm',
+                      total, meta.get('coverage_pct', 0.0),
+                      meta.get('risk_coverage_pct', 0.0), meta.get('route_length_m', 0.0))
+
+        reached = 0
+        failed = 0
+        for idx, wp in enumerate(route):
+            if self._cancelled():
+                break
+            if time.monotonic() >= deadline:
+                break
+            if not self._pose_fresh() or not self._health_ok():
+                raise RuntimeError('巡航定位或激光健康失效，已停止')
+            label = wp.get('label', '巡航点%d' % (idx + 1))
+            self._push_json({
+                'type': 'patrol', 'state': 'navigating', 'mode': 'risk_patrol',
+                'index': idx + 1, 'total': total, 'target': label,
+                'x': wp['x'], 'y': wp['y'],
+                'message': '前往「%s」（%d/%d）' % (label, idx + 1, total),
+            })
+            ok, detail = self._send_goal_and_wait(
+                wp['x'], wp['y'], wp['yaw'],
+                timeout=min(self.nav_goal_timeout, max(0.01, deadline - time.monotonic())))
+            if self._cancelled():
+                break
+            if ok and (not self._pose_fresh() or self._pose_dist_to(wp['x'], wp['y']) > 0.45):
+                ok, detail = False, '定位证据未确认到达观测点'
+            if ok:
+                reached += 1
+                self.cmd_vel_pub.publish(Twist())
+                self._push_json({
+                    'type': 'patrol', 'state': 'scanning', 'mode': 'risk_patrol',
+                    'index': idx + 1, 'total': total, 'target': label,
+                    'message': '在「%s」全景安防检测（火灾/烟雾/跌倒）' % label,
+                })
+                self._patrol_active_scan(self.patrol_dwell, deadline,
+                                         spin_safe=wp.get('spin_safe', True))
+            else:
+                failed += 1
+                self._push_json({
+                    'type': 'patrol', 'state': 'point_failed', 'mode': 'risk_patrol',
+                    'index': idx + 1, 'total': total, 'target': label,
+                    'message': '跳过「%s」：%s' % (label, detail),
+                })
+
+        if self._cancelled():
+            state = 'error' if self._nav_blocked.is_set() else 'stopped'
+            msg = self._blocked_reason or '巡航已停止'
+        elif reached > 0:
+            state = 'completed'
+            msg = '本轮巡航完成：到达 %d/%d 点，告警 %d 次' % (
+                reached, total, self._patrol_alert_count)
+        else:
+            state = 'error'
+            msg = '巡航未成功到达任何观测点（失败 %d/%d）' % (failed, total)
+        self._push_json({
+            'type': 'patrol', 'state': state, 'mode': 'risk_patrol',
+            'index': reached + failed, 'total': total,
+            'reached': reached, 'failed': failed,
+            'alerts_detected': int(self._patrol_alert_count),
+            'coverage_pct': meta.get('coverage_pct', 0.0),
+            'route_length_m': meta.get('route_length_m', 0.0),
+            'message': msg,
+        })
 
     def _cruise_points(self):
         """v10.8: autonomous map patrol; no semantic objects are required."""
@@ -4867,6 +5085,36 @@ class TcpControlServer(object):
                 self._push_task_snapshot('patrol')
             return
 
+        # ---------- 定时巡检调度 (v10.8.29 车端持久化定时巡检) ----------
+        if cmd_type == 'schedule':
+            sched = getattr(self, 'patrol_scheduler', None)
+            if sched is None:
+                self._push_json({'type': 'schedule', 'state': 'error',
+                                 'message': '定时巡检模块不可用'})
+                return
+            if action in ('set', 'start', 'enable'):
+                try:
+                    snap = sched.configure(
+                        enabled=bool(cmd.get('enabled', True)),
+                        interval_sec=float(cmd.get('interval_sec', 0.0) or 0.0),
+                        interval_hours=float(cmd.get('interval_hours', 0.0) or 0.0),
+                        times=cmd.get('times'),
+                        mode=cmd.get('mode', 'risk_patrol'),
+                    )
+                    self._push_json(dict({'type': 'schedule', 'message': '定时巡检已设置'}, **snap))
+                except (TypeError, ValueError) as exc:
+                    self._push_json({'type': 'schedule', 'state': 'error', 'message': str(exc)})
+            elif action in ('clear', 'disable', 'stop'):
+                snap = sched.disable()
+                self._push_json(dict({'type': 'schedule', 'message': '定时巡检已关闭'}, **snap))
+            elif action == 'status':
+                snap = sched.snapshot()
+                self._push_json(dict({'type': 'schedule'}, **snap))
+            else:
+                self._push_json({'type': 'schedule', 'state': 'error',
+                                 'message': '未知 schedule 动作: %s' % action})
+            return
+
         # ---------- 手动遥控（接管优先：取消自动导航/巡检）----------
         if cmd_type == 'motion':
             if action == 'stop':
@@ -5054,9 +5302,41 @@ class TcpControlServer(object):
         names = {0: "fall", 1: "fire", 2: "smoke", 3: "water_leak",
                  4: "intruder", 5: "low_battery", 6: "robot_stuck"}
         name = names.get(msg.alert_type, "unknown")
+        self._last_alert_mono = time.monotonic()
+        if self.patrol_active:
+            self._patrol_alert_count = getattr(self, '_patrol_alert_count', 0) + 1
         rospy.logwarn("告警! %s conf=%.2f", name, msg.confidence)
-        self._push_json({"type": "alert", "alert_name": name,
-                         "confidence": msg.confidence, "description": msg.description})
+        self._push_json({
+            "type": "alert",
+            "alert_name": name,
+            "alert_type": int(msg.alert_type),
+            "confidence": round(float(msg.confidence), 3),
+            "description": msg.description,
+            "pose": dict(self.robot_pose),
+            "patrol_active": bool(self.patrol_active),
+        })
+
+    def _schedule_tick(self):
+        sched = getattr(self, 'patrol_scheduler', None)
+        if sched is None or not sched.enabled:
+            return
+        due, reason = sched.check_due()
+        if not due:
+            return
+        with self._task_lock:
+            busy = (self._task_active is not None or self.patrol_active
+                    or self.nav_busy or self.mapping_state in ('starting', 'mapping'))
+        if busy:
+            sched.mark_triggered(reason=reason, skipped_busy=True)
+            rospy.loginfo("[定时巡检] 到点(%s)但小车忙，跳过本次", reason)
+            self._push_json({'type': 'schedule', 'state': 'skipped_busy',
+                             'reason': reason, 'message': '小车正忙，跳过本次定时巡检'})
+            return
+        sched.mark_triggered(reason=reason, skipped_busy=False)
+        rospy.loginfo("[定时巡检] 到点(%s)，自动启动模式=%s", reason, sched.mode)
+        self._push_json({'type': 'schedule', 'state': 'triggered', 'mode': sched.mode,
+                         'reason': reason, 'message': '定时巡检已自动触发'})
+        self.start_patrol(sched.mode)
 
     def _heartbeat(self, event):
         if not self.enable_status_push:
@@ -5095,6 +5375,7 @@ class TcpControlServer(object):
                        "blocked_reason": self._blocked_reason,
                        "semantic_reason": self._semantic_reason}
         self._push_json(payload)
+        self._schedule_tick()
 
     # ================================================================
     # 建图子进程（拉起 / 看门 / 收尾保存）
