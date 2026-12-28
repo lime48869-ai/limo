@@ -153,9 +153,12 @@ class FrontierExplorerV10(object):
         self.w_path_cost = float(rospy.get_param('~w_path_cost', 0.8))
         rospy.loginfo('[探索10816] 文件=%s；入口40/50cm；独立恢复通道+双向恢复', __file__)
         self.w_novelty = float(rospy.get_param('~w_novelty', 1.5))
-        # v10.8.29: ray-cast expected visibility information gain + heading continuity
+        # v10.8.29 + v10.9.0: ray-cast expected visibility information gain + heading continuity
+        # + external benchmark policies (ig_heading | yamauchi_nearest | largest_frontier)
+        self.frontier_policy = str(rospy.get_param('~frontier_policy', 'ig_heading')).lower().strip()
         self.info_gain_raycast = bool(rospy.get_param('~info_gain_raycast', True))
         self.info_gain_range_m = float(rospy.get_param('~info_gain_range_m', 4.0))
+        self.min_marginal_ig_cells = max(0, int(rospy.get_param('~min_marginal_ig_cells', 0)))
         self.w_heading = float(rospy.get_param('~w_heading', 0.35))
         self.coverage_cell_size = float(rospy.get_param('~coverage_cell_size', 0.5))
         self.required_coverage_passes = max(1, int(rospy.get_param('~required_coverage_passes', 2)))
@@ -553,7 +556,9 @@ class FrontierExplorerV10(object):
             self.no_pose_since = None
             self.unentered_openings = []
             from task_progress import Coverage
-            self._coverage = Coverage()
+            self._coverage = Coverage(
+                size=getattr(self, 'coverage_cell_size', 0.5),
+                required_passes=getattr(self, 'required_coverage_passes', 2))
             self._coverage_excluded = []
             self._breadcrumbs = []
             self._return_cooldowns = []
@@ -1241,10 +1246,15 @@ class FrontierExplorerV10(object):
             cy = sum(c[1] for c in cells)/float(len(cells))
             view_yaw = math.atan2(cy-gy, cx-gx) if math.hypot(cx-gx,cy-gy)>1e-6 else math.atan2(wy-ry,wx-rx)
             size_norm = size / float(max_size)
+            ig_raw = None
             if getattr(self, 'info_gain_raycast', False):
                 ig_raw = self.raycast_info_gain(
                     grid, gx, gy, width, height, res,
                     max_range_m=getattr(self, 'info_gain_range_m', 4.0))
+                # v10.9.0: Diminishing Marginal IG filter skips tiny unreachable slivers
+                min_ig = int(getattr(self, 'min_marginal_ig_cells', 0))
+                if min_ig > 0 and ig_raw < min_ig and size < max(self.frontier_min_size * 2, 12):
+                    continue
                 # Normalize against a 2.5m-radius quarter-sector visibility reference
                 ig_ref = max(20.0, 0.25 * math.pi * ((getattr(self, 'info_gain_range_m', 4.0) / max(res, 1e-3)) ** 2) * 0.12)
                 ig_ray_norm = min(1.0, float(ig_raw) / ig_ref)
@@ -1275,13 +1285,21 @@ class FrontierExplorerV10(object):
                 diag['n_deferred'] += 1
                 continue
             if not forced_escape:
-                cost = self.compute_cost(path_len_m, info_gain_norm, visited_penalty,
-                                         fail_penalty, novelty_m,
-                                         w_info_gain=self.w_info_gain,
-                                         w_path_cost=self.w_path_cost,
-                                         w_novelty=self.w_novelty,
-                                         heading_diff_rad=heading_diff,
-                                         w_heading=getattr(self, 'w_heading', 0.0))
+                policy = getattr(self, 'frontier_policy', 'ig_heading')
+                if policy == 'yamauchi_nearest':
+                    # Classic Yamauchi (1997) nearest-frontier baseline
+                    cost = float(path_len_m) + visited_penalty + fail_penalty
+                elif policy == 'largest_frontier':
+                    # Classic largest-cluster frontier baseline
+                    cost = -3.0 * size_norm + 0.15 * float(path_len_m) + visited_penalty + fail_penalty
+                else:
+                    cost = self.compute_cost(path_len_m, info_gain_norm, visited_penalty,
+                                             fail_penalty, novelty_m,
+                                             w_info_gain=self.w_info_gain,
+                                             w_path_cost=self.w_path_cost,
+                                             w_novelty=self.w_novelty,
+                                             heading_diff_rad=heading_diff,
+                                             w_heading=getattr(self, 'w_heading', 0.0))
                 candidates.append({
                     'wx': wx, 'wy': wy, 'yaw': view_yaw,
                     'path_len_m': path_len_m,

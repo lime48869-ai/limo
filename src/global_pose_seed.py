@@ -148,15 +148,18 @@ def ray_visible(cells, w, h, res, ox, oy, x0, y0, x1, y1, margin=0.35):
 
 
 def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, res, ox, oy,
-                              include_movable=False):
-    """Score a candidate pose (x, y, yaw) against live monocular YOLO observations.
+                              include_movable=False, use_neg_vis=True, fov_half_deg=26.0):
+    """Score a candidate pose (x, y, yaw) against live monocular YOLO observations
+    using both Positive and Negative IDF-weighted semantic visibility likelihoods.
 
-    Returns (score, matched_count) where score lies in [-0.25, +0.75].
-    Positive score means live detections match visible landmarks at expected
-    bearings/ranges; negative score penalizes unexplained detections in a
-    geometrically symmetric wrong room. Uses per-landmark IDF weights when available.
+    Returns (score, matched_count) where score lies in [-0.45, +0.75].
+    - Positive term: rewards live detections matching ray-visible landmarks at
+      expected bearing and range (weighted by IDF 1/sqrt(N_c)).
+    - Negative visibility term (when use_neg_vis=True, inspired by Zimmerman et al.,
+      IEEE RA-L 2023): penalizes hypotheses predicting an unoccluded high-IDF
+      landmark squarely inside the camera FOV that was NOT detected.
     """
-    if not live_observations or not landmarks:
+    if not landmarks:
         return 0.0, 0
     rx, ry, yaw = pose
     sigma_b = math.radians(22.0)
@@ -164,6 +167,7 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
     num = 0.0
     den = 0.0
     matched = 0
+    seen_cats = set()
     # Effective category weight from landmark IDF weights (falls back to static tier weight)
     cat_weights = {}
     for lm in landmarks:
@@ -171,7 +175,7 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
         w_lm = float(lm.get('weight', STATIC_TIER_WEIGHT.get(c, 0.0)))
         if c and (c not in cat_weights or w_lm > cat_weights[c]):
             cat_weights[c] = w_lm
-    for obs in live_observations:
+    for obs in (live_observations or ()):
         cat = canonical_label(obs.get('label'))
         base_w = cat_weights.get(cat, STATIC_TIER_WEIGHT.get(cat, 0.0))
         if base_w <= 0.0 and include_movable:
@@ -187,6 +191,7 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
             continue
         if not math.isfinite(bearing) or not math.isfinite(conf) or conf < 0.45:
             continue
+        seen_cats.add(cat)
         if obs_range is not None and (not math.isfinite(obs_range) or obs_range <= 0.1):
             obs_range = None
         w_obs = base_w * max(0.5, min(1.0, conf))
@@ -219,9 +224,85 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
             matched += 1
         num += w_obs * (best_support - 0.25)
         den += w_obs
-    if den <= 1e-9:
-        return 0.0, 0
-    return float(num / den), matched
+
+    pos_score = float(num / den) if den > 1e-9 else 0.0
+
+    # Negative Semantic Visibility Likelihood: penalize predicting an unoccluded
+    # unique/high-IDF landmark right in front of the camera when none was observed.
+    neg_pen = 0.0
+    if use_neg_vis:
+        fov_rad = math.radians(max(10.0, min(32.0, float(fov_half_deg))))
+        for lm in landmarks:
+            w_lm = float(lm.get('weight', 0.0))
+            if w_lm < 0.55 or lm['label'] in seen_cats:
+                continue
+            dx = lm['x'] - rx
+            dy = lm['y'] - ry
+            exp_r = math.hypot(dx, dy)
+            if not (0.95 <= exp_r <= 3.8):
+                continue
+            exp_b = abs(_wrap_angle(math.atan2(dy, dx) - yaw))
+            if exp_b > fov_rad:
+                continue
+            if not ray_visible(cells, w, h, res, ox, oy, rx, ry, lm['x'], lm['y'],
+                               margin=max(0.35, lm['radius'] + 0.15)):
+                continue
+            center_fac = math.cos(0.5 * math.pi * (exp_b / fov_rad))
+            range_fac = max(0.35, 1.0 - max(0.0, exp_r - 1.5) / 3.0)
+            neg_pen += 0.18 * w_lm * center_fac * range_fac
+        neg_pen = min(0.35, neg_pen)
+
+    return float(pos_score - neg_pen), matched
+
+
+def select_disambiguating_yaw(hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+                              fov_half_deg=30.0):
+    """Active Semantic Disambiguation (v10.9.0): choose the minimum-rotation turn
+    delta (radians) that maximizes expected IDF-weighted semantic visibility
+    divergence across competing ambiguous geometric hypotheses."""
+    if len(hypotheses) < 2 or not semantic_landmarks:
+        return math.radians(120.0)
+    top_h = hypotheses[:4]
+    fov_rad = math.radians(fov_half_deg)
+    deltas_deg = (60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)
+    best_delta = math.radians(120.0)
+    best_util = 0.0
+
+    def expected_profile(pose, delta):
+        rx, ry, yaw0 = pose
+        yaw = _wrap_angle(yaw0 + delta)
+        prof = {}
+        for lm in semantic_landmarks:
+            w_lm = float(lm.get('weight', 0.0))
+            if w_lm < 0.35:
+                continue
+            dx, dy = lm['x'] - rx, lm['y'] - ry
+            exp_r = math.hypot(dx, dy)
+            if not (0.75 <= exp_r <= 4.5):
+                continue
+            if abs(_wrap_angle(math.atan2(dy, dx) - yaw)) > fov_rad:
+                continue
+            if ray_visible(cells, w, h, res, ox, oy, rx, ry, lm['x'], lm['y'],
+                           margin=max(0.35, lm['radius'] + 0.15)):
+                lbl = lm['label']
+                prof[lbl] = max(prof.get(lbl, 0.0), w_lm)
+        return prof
+
+    for deg in deltas_deg:
+        delta = math.radians(deg)
+        profs = [expected_profile(item[2], delta) for item in top_h]
+        # Pairwise symmetric L1 visibility divergence weighted by mode plausibility
+        div = 0.0
+        for i in range(len(profs)):
+            for j in range(i + 1, len(profs)):
+                keys = set(profs[i].keys()) | set(profs[j].keys())
+                pair_d = sum(abs(profs[i].get(k, 0.0) - profs[j].get(k, 0.0)) for k in keys)
+                div += pair_d / float(1 + i + j)
+        util = div - 0.03 * abs(delta)
+        if div > 0.15 and util > best_util:
+            best_util = util
+            best_delta = delta
+    return best_delta
 
 
 def _distinct(a, b, dist_tol=0.50, yaw_tol=0.40):
@@ -354,7 +435,10 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
             gyc = np.clip(gy, 0, h - 1)
             valid = inb & (cells[gyc, gxc] >= 0)
             dist = np.where(valid, field[gyc, gxc], 2.0)
-            scores = np.exp(inv_2s2_f * (dist ** 2)).mean(axis=1)
+            # Occlusion-robust truncated tail (v10.9.0): localized unmapped objects
+            # cap at 0.80m instead of collapsing the full scan likelihood.
+            dist_rob = np.minimum(dist, 0.80)
+            scores = np.exp(inv_2s2_f * (dist_rob ** 2)).mean(axis=1)
             fracs = (dist <= 0.25).mean(axis=1)
             i_max = int(np.argmax(scores))
             cand = (float(scores[i_max]), float(fracs[i_max]),
@@ -407,25 +491,26 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'elapsed_ms': round(elapsed_ms, 1),
     })
 
-    if best_frac < 0.65 or best_geo < 0.50:
+    if best_frac < 0.60 or best_geo < 0.46:
         detail = ('global geo weak: match=%.0f%% geo=%.3f gap=%.3f (%.0fms)'
                   % (best_frac * 100.0, best_geo, geo_gap, elapsed_ms))
         return None, 'weak', detail
 
     # Unambiguous pure geometry succeeds immediately without needing semantic tie-breaking:
     # - Pure geo mode ('geo'): accepts at standard gap >= 0.045
-    # - Semantic mode ('semantic'): when a rival mode is within 0.14 and live semantic
-    #   observations exist, ALWAYS evaluate the joint geometric-semantic posterior so
-    #   semantics can disambiguate perceptually aliased / mirror-symmetric rooms!
+    # - Semantic mode ('semantic'): when a rival mode is within 0.14 and semantic
+    #   landmarks exist, evaluate positive + negative semantic visibility posterior so
+    #   both observed and conspicuously absent unique fixtures break mirror symmetry.
     use_sem = mode in ('semantic', 'semantic_naive')
     naive_sem = (mode == 'semantic_naive')
+    use_neg_vis = (mode == 'semantic')
     geo_short_circuit = (
         best_frac >= 0.72 and best_geo >= 0.58 and (
             (not use_sem and geo_gap >= 0.045)
             or (use_sem and (
                 geo_gap >= 0.14
                 or (not semantic_landmarks and geo_gap >= 0.045)
-                or (not live_observations and geo_gap >= 0.08)
+                or (naive_sem and not live_observations and geo_gap >= 0.08)
             ))
         )
     )
@@ -434,7 +519,10 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
                   % (best_frac * 100.0, best_geo, geo_gap, elapsed_ms))
         return dict(zip(('x', 'y', 'yaw'), best_pose)), 'accepted_geo', detail
 
-    if not use_sem or not semantic_landmarks or not live_observations:
+    if not use_sem or not semantic_landmarks or (naive_sem and not live_observations):
+        if use_sem and semantic_landmarks:
+            diag['recommended_peek_rad'] = round(float(select_disambiguating_yaw(
+                hypotheses, semantic_landmarks, cells, w, h, res, ox, oy)), 4)
         detail = ('global geo ambiguous: match=%.0f%% geo=%.3f gap=%.3f modes=%d obs=%d (%.0fms)'
                   % (best_frac * 100.0, best_geo, geo_gap, len(hypotheses),
                      len(live_observations), elapsed_ms))
@@ -448,23 +536,29 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
             continue
         sem_s, sem_m = score_semantic_hypothesis(
             pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
-            include_movable=naive_sem)
+            include_movable=naive_sem, use_neg_vis=use_neg_vis)
         total = geo_s + lambda_sem * sem_s
         scored.append((total, geo_s, sem_s, sem_m, frac, pose))
     scored.sort(key=lambda item: item[0], reverse=True)
     top = scored[0]
     fused_gap = top[0] - (scored[1][0] if len(scored) > 1 else -1.0)
+    sem_contrast = top[2] - (scored[1][2] if len(scored) > 1 else 0.0)
     diag.update({
         'top_fused': round(top[0], 4),
         'top_sem': round(top[2], 4),
         'sem_matches': int(top[3]),
+        'sem_contrast': round(sem_contrast, 4),
         'fused_gap': round(fused_gap, 4),
     })
     detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f (%.0fms)'
               % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, elapsed_ms))
-    if top[3] >= 1 and top[4] >= 0.68 and top[1] >= 0.52 and fused_gap >= 0.04:
+    # Accept via positive semantic match OR strong negative-visibility contrast
+    if ((top[3] >= 1 or (use_neg_vis and sem_contrast >= 0.12))
+            and top[4] >= 0.64 and top[1] >= 0.48 and fused_gap >= 0.04):
         return dict(zip(('x', 'y', 'yaw'), top[5])), 'accepted_semantic', detail
     # If semantics did not match any landmark (e.g. non-mapped object) but pure geo was clearly distinct
     if top[3] == 0 and best_frac >= 0.72 and best_geo >= 0.58 and geo_gap >= 0.08:
         return dict(zip(('x', 'y', 'yaw'), best_pose)), 'accepted_geo', detail + ' (geo fallback)'
+    diag['recommended_peek_rad'] = round(float(select_disambiguating_yaw(
+        hypotheses, semantic_landmarks, cells, w, h, res, ox, oy)), 4)
     return None, 'ambiguous', detail + ' (still ambiguous)'

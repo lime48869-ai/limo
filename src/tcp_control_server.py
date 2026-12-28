@@ -1378,8 +1378,48 @@ class TcpControlServer(object):
                     c['score'] -= .75
                     c['semantic_conflict'] = True
                     break
-        # Preserve every eligible alternate when the high-observation point fails.
-        cands.sort(key=lambda c: (c['obs_count'] >= self.patrol_min_obs, c['score']), reverse=True)
+        # v10.9.0: Map-clearance approachability bonus (deprioritize under-table/dead-corner instances)
+        with self._grid_lock:
+            _grid = self._latest_grid
+        if _grid is not None and len(cands) > 1:
+            try:
+                gw, gh, gres, gox, goy, gdata = _grid
+                for c in cands:
+                    open_cnt = 0
+                    for r_ring in (0.65, 1.05):
+                        for k_ang in range(8):
+                            ang = k_ang * (math.pi / 4.0)
+                            px = c['mx'] + r_ring * math.cos(ang)
+                            py = c['my'] + r_ring * math.sin(ang)
+                            ix = int(math.floor((px - gox) / gres))
+                            iy = int(math.floor((py - goy) / gres))
+                            if 2 <= ix < gw - 2 and 2 <= iy < gh - 2:
+                                ok_patch = True
+                                for dy in (-2, 0, 2):
+                                    for dx in (-2, 0, 2):
+                                        v = gdata[(iy + dy) * gw + (ix + dx)]
+                                        if v < 0 or v > 25:
+                                            ok_patch = False
+                                            break
+                                    if not ok_patch:
+                                        break
+                                if ok_patch:
+                                    open_cnt += 1
+                    c['open_views'] = open_cnt
+                    if open_cnt == 0:
+                        c['score'] -= 1.8
+                    else:
+                        c['score'] += min(0.6, 0.08 * open_cnt)
+            except Exception:
+                pass
+        # Preserve every eligible alternate; rank verified / high-evidence fixtures ahead of
+        # low-observation single-glimpse phantoms while keeping full multi-candidate fallback.
+        def _cand_rank(c):
+            e = c.get('entry') or {}
+            verified_high = bool(e.get('verified')) or (
+                not e.get('candidate') and c['obs_count'] >= max(5, self.patrol_min_obs))
+            return (verified_high, c['obs_count'] >= self.patrol_min_obs, c['score'])
+        cands.sort(key=_cand_rank, reverse=True)
         for c in cands:
             if c['obs_count'] < self.patrol_min_obs:
                 rospy.logwarn('[导航-v10.6.5] 候选 "%s" 仅被观测 %d 次(<patrol_min_obs=%d)，'
@@ -1907,6 +1947,11 @@ class TcpControlServer(object):
         except ImportError as exc:
             rospy.logwarn('[全局定位10828] 依赖缺失: %s', str(exc))
             return False
+        # Wait briefly for initial /map and fresh /scan before giving up (bounded loop, safe under mocked clocks)
+        for _ in range(15):
+            if self._cancelled() or (self._latest_grid is not None and self._scan_age() <= 0.6):
+                break
+            self._wait_cancel(0.1)
         if self._latest_grid is None or self._scan_age() > 0.6:
             return False
         with self._grid_lock:
@@ -1964,11 +2009,16 @@ class TcpControlServer(object):
                 break
             if step_idx >= 2:
                 break
-            # Active semantic peek: rotate 120 deg to observe disambiguating room landmarks
+            # Active semantic peek (v10.9.0): rotate toward optimal disambiguating angle
             peeks += 1
+            peek_rad = float(diag.get('recommended_peek_rad', math.radians(120.0)))
+            if not math.isfinite(peek_rad) or abs(peek_rad) < math.radians(30.0):
+                peek_rad = math.radians(120.0)
             self._push_json({'type': 'nav', 'state': 'starting',
-                             'message': '全局语义辅助定位转向观察(%d/2)…' % peeks})
-            if not self._spin_angle(math.radians(120.0), self.reloc_spin_rate):
+                             'message': '全局语义辅助定位主动消歧转向 %.0f° (%d/2)…' % (
+                                 math.degrees(peek_rad), peeks)})
+            peek_rate = self.reloc_spin_rate if peek_rad >= 0 else -self.reloc_spin_rate
+            if not self._spin_angle(abs(peek_rad), peek_rate):
                 break
             self._wait_cancel(0.35)
             min_capture = self._ros_seconds()
@@ -4586,10 +4636,13 @@ class TcpControlServer(object):
                         continue   # 换下一个候选区域
                     rospy.logwarn("[视觉-v10.6] 虽被堵但已在%.1fm内，仍尝试视觉对接",
                                   near_rad)
-                # ---- 阶段3：到达/途中抢占/已在半径内 -> 进程内视觉伺服 ----
+                # ---- 阶段3：到达/途中抢占/已在半径内或目标已在视野 -> 进程内视觉伺服 ----
+                if not self._pose_fresh() and getattr(self, 'localization', 'amcl') == 'amcl':
+                    self._request_nomotion_update(times=2)
                 near = (status in ("ARRIVED", "HANDOFF") or
                         (not self._cancelled() and self._pose_fresh() and self._health_ok() and
-                         self._pose_dist_to(cx, cy) <= near_rad))
+                         (self._pose_dist_to(cx, cy) <= near_rad
+                          or self._frames_target_seen(target_cats) >= 1)))
                 if not near:
                     last_detail = "粗导航未能靠近：%s" % msg
                     rospy.logwarn("[视觉-v10.6.5] 候选区域 %d/%d 未靠近(%s)，换下一个",
@@ -4875,6 +4928,8 @@ class TcpControlServer(object):
             target_coverage=getattr(self, 'patrol_target_coverage', 0.90),
             max_points=min(getattr(self, 'patrol_route_max_points', 12),
                            max(1, int(self.patrol_max_points))),
+            strategy=str(rospy.get_param('~patrol_strategy', 'submodular_risk')),
+            seed=int(rospy.get_param('~patrol_seed', 0)),
         )
         route, meta, reason = planner.plan_route(grid, pose, sem_anchors)
         if not route:

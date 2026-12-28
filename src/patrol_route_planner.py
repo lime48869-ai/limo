@@ -66,7 +66,8 @@ class PatrolRoutePlanner(object):
 
     def __init__(self, radius=0.18, vis_range_m=2.6, target_coverage=0.90,
                  max_points=12, min_spacing_m=1.15, candidate_stride_m=0.55,
-                 num_rays=24, spin_clearance_m=0.30):
+                 num_rays=24, spin_clearance_m=0.30,
+                 strategy='submodular_risk', travel_alpha=0.12, seed=0):
         if not all(math.isfinite(v) and v > 0 for v in (
                 radius, vis_range_m, target_coverage, min_spacing_m,
                 candidate_stride_m, spin_clearance_m)):
@@ -79,6 +80,9 @@ class PatrolRoutePlanner(object):
         self.candidate_stride_m = float(candidate_stride_m)
         self.num_rays = max(8, int(num_rays))
         self.spin_clearance_m = float(spin_clearance_m)
+        self.strategy = str(strategy or 'submodular_risk').lower().strip()
+        self.travel_alpha = max(0.0, min(0.5, float(travel_alpha)))
+        self.seed = int(seed)
 
     @staticmethod
     def _erode_circle(mask, radius_m, res):
@@ -313,88 +317,143 @@ class PatrolRoutePlanner(object):
         if len(spin_safe_cands) >= min(3, self.max_points):
             candidates = spin_safe_cands
 
-        # Weighted greedy visibility set cover
+        # Select vantage points according to strategy:
+        # - submodular_risk (Ours): Monotone submodular weighted visibility set-cover
+        #   with gentle travel-distance normalization + 2-opt TSP.
+        # - uniform_grid / lawnmower / random_wp: Classic published patrol baselines
+        #   evaluated under the exact same clearance & safety constraints.
         covered = set()
         covered_weight = 0.0
         selected = []
-        while len(selected) < self.max_points:
-            if covered_weight >= self.target_coverage * total_weight:
-                break
-            best_cand = None
-            best_score = 0.0
-            best_gain_w = 0.0
-            for c in candidates:
-                if any(math.hypot(c['x'] - s['x'], c['y'] - s['y']) < self.min_spacing_m
-                       for s in selected):
-                    continue
-                new_cells = c['vis'] - covered
-                if not new_cells:
-                    continue
-                gain_w = sum(cell_weights[cid] for cid in new_cells)
-                # Slight bonus for viewpoints with full 360-degree spin clearance
-                score = gain_w * (1.12 if c['spin_safe'] else 1.0)
-                if score > best_score:
-                    best_score = score
-                    best_gain_w = gain_w
-                    best_cand = c
-            if best_cand is None or best_gain_w <= 1e-6:
-                break
-            # Stop adding marginal points once >= 82% covered and gain < 2.5%
-            if (covered_weight >= 0.82 * total_weight
-                    and best_gain_w < 0.025 * total_weight):
-                break
-            new_cells = best_cand['vis'] - covered
-            covered |= new_cells
-            covered_weight += best_gain_w
+        marginal_gains = []
+        strategy = getattr(self, 'strategy', 'submodular_risk')
 
-            # Choose semantic label & optimal initial viewing yaw
+        def _append_wp(cand_item, new_cells, gain_w):
             near_sem = None
             best_sem_score = -1.0
             for obj in clean_sem:
-                d_obj = math.hypot(best_cand['x'] - obj['x'], best_cand['y'] - obj['y'])
+                d_obj = math.hypot(cand_item['x'] - obj['x'], cand_item['y'] - obj['y'])
                 if d_obj <= self.vis_range_m + 0.6:
                     sc = obj['w'] / (0.6 + d_obj)
                     if sc > best_sem_score:
                         best_sem_score = sc
                         near_sem = obj
-
-            if near_sem is not None:
-                des_yaw = math.atan2(near_sem['y'] - best_cand['y'],
-                                     near_sem['x'] - best_cand['x'])
+            if near_sem is not None and strategy == 'submodular_risk':
+                des_yaw = math.atan2(near_sem['y'] - cand_item['y'],
+                                     near_sem['x'] - cand_item['x'])
                 label = CATEGORY_CN.get(near_sem['class'], near_sem['class'])
-            else:
-                # Face centroid of newly covered cells
+            elif new_cells:
                 avg_x = sum(ox + ((cid % cw) * coarse_step + 0.5 * coarse_step) * res
                             for cid in new_cells) / float(len(new_cells))
                 avg_y = sum(oy + ((cid // cw) * coarse_step + 0.5 * coarse_step) * res
                             for cid in new_cells) / float(len(new_cells))
-                des_yaw = math.atan2(avg_y - best_cand['y'], avg_x - best_cand['x'])
+                des_yaw = math.atan2(avg_y - cand_item['y'], avg_x - cand_item['x'])
                 label = u'房间巡航点%d' % (len(selected) + 1)
-
-            # Pick collision-free yaw closest to des_yaw
+            else:
+                des_yaw = 0.0
+                label = u'房间巡航点%d' % (len(selected) + 1)
             if CruisePlanner.footprint_clear(free, res, ox, oy,
-                                             best_cand['x'], best_cand['y'], des_yaw):
+                                             cand_item['x'], cand_item['y'], des_yaw):
                 yaw = des_yaw
             else:
-                yaw = min(best_cand['valid_yaws'],
+                yaw = min(cand_item['valid_yaws'],
                           key=lambda a: abs(math.atan2(math.sin(a - des_yaw),
                                                        math.cos(a - des_yaw))))
-
             selected.append({
-                'x': round(best_cand['x'], 3),
-                'y': round(best_cand['y'], 3),
+                'x': round(cand_item['x'], 3),
+                'y': round(cand_item['y'], 3),
                 'yaw': round(float(yaw), 4),
                 'label': label,
-                'risk_score': round(best_gain_w, 2),
-                'spin_safe': best_cand['spin_safe'],
-                'coverage_gain_pct': round(100.0 * best_gain_w / max(total_weight, 1e-6), 1),
+                'risk_score': round(gain_w, 2),
+                'spin_safe': cand_item['spin_safe'],
+                'coverage_gain_pct': round(100.0 * gain_w / max(total_weight, 1e-6), 1),
             })
+
+        if strategy == 'random_wp':
+            import random
+            rng = random.Random(int(getattr(self, 'seed', 0)))
+            pool = list(candidates)
+            rng.shuffle(pool)
+            for c in pool:
+                if len(selected) >= self.max_points:
+                    break
+                if any(math.hypot(c['x'] - s['x'], c['y'] - s['y']) < self.min_spacing_m
+                       for s in selected):
+                    continue
+                new_cells = c['vis'] - covered
+                gain_w = sum(cell_weights[cid] for cid in new_cells)
+                covered |= new_cells
+                covered_weight += gain_w
+                marginal_gains.append(round(100.0 * gain_w / max(total_weight, 1e-6), 2))
+                _append_wp(c, new_cells, gain_w)
+        elif strategy in ('uniform_grid', 'lawnmower'):
+            # Spatially uniform / boustrophedon (lawnmower) sweep over reachable map
+            row_band = max(self.min_spacing_m, 1.5)
+            sorted_cands = sorted(candidates, key=lambda c: (int(math.floor(c['y'] / row_band)),
+                                                             c['x'] if (int(math.floor(c['y'] / row_band)) % 2 == 0) else -c['x']))
+            chosen = []
+            for c in sorted_cands:
+                if any(math.hypot(c['x'] - s['x'], c['y'] - s['y']) < max(self.min_spacing_m * 1.35, 1.6)
+                       for s in chosen):
+                    continue
+                chosen.append(c)
+            if len(chosen) > self.max_points:
+                idxs = np.linspace(0, len(chosen) - 1, self.max_points).astype(int)
+                chosen = [chosen[int(i)] for i in idxs]
+            for c in chosen:
+                new_cells = c['vis'] - covered
+                gain_w = sum(cell_weights[cid] for cid in new_cells)
+                covered |= new_cells
+                covered_weight += gain_w
+                marginal_gains.append(round(100.0 * gain_w / max(total_weight, 1e-6), 2))
+                _append_wp(c, new_cells, gain_w)
+        else:
+            # Default: Cost-normalized monotone submodular risk-visibility set cover
+            prev_xy = (float(pose['x']), float(pose['y']))
+            alpha = float(getattr(self, 'travel_alpha', 0.12))
+            while len(selected) < self.max_points:
+                if covered_weight >= self.target_coverage * total_weight:
+                    break
+                best_cand = None
+                best_score = 0.0
+                best_gain_w = 0.0
+                for c in candidates:
+                    if any(math.hypot(c['x'] - s['x'], c['y'] - s['y']) < self.min_spacing_m
+                           for s in selected):
+                        continue
+                    new_cells = c['vis'] - covered
+                    if not new_cells:
+                        continue
+                    gain_w = sum(cell_weights[cid] for cid in new_cells)
+                    d_step = math.hypot(c['x'] - prev_xy[0], c['y'] - prev_xy[1])
+                    dist_norm = (1.0 + d_step) ** alpha if alpha > 0.0 else 1.0
+                    # Slight bonus for viewpoints with full 360-degree spin clearance
+                    score = (gain_w / dist_norm) * (1.12 if c['spin_safe'] else 1.0)
+                    if score > best_score:
+                        best_score = score
+                        best_gain_w = gain_w
+                        best_cand = c
+                if best_cand is None or best_gain_w <= 1e-6:
+                    break
+                # Stop adding marginal points once >= 82% covered and gain < 2.5%
+                if (covered_weight >= 0.82 * total_weight
+                        and best_gain_w < 0.025 * total_weight):
+                    break
+                new_cells = best_cand['vis'] - covered
+                covered |= new_cells
+                covered_weight += best_gain_w
+                prev_xy = (best_cand['x'], best_cand['y'])
+                marginal_gains.append(round(100.0 * best_gain_w / max(total_weight, 1e-6), 2))
+                _append_wp(best_cand, new_cells, best_gain_w)
 
         if not selected:
             return [], {}, '未生成有效巡检路线'
 
-        # Order selected viewpoints via 2-opt TSP from current robot pose
-        ordered = self._solve_2opt_tsp((float(pose['x']), float(pose['y'])), selected)
+        # Order selected viewpoints: keep boustrophedon order for lawnmower, 2-opt TSP otherwise
+        if strategy == 'lawnmower':
+            ordered = list(selected)
+        else:
+            ordered = self._solve_2opt_tsp((float(pose['x']), float(pose['y'])), selected)
         # Disambiguate duplicate zone labels (e.g., 客厅沙发区#1, #2)
         seen_labels = {}
         for wp in ordered:
@@ -409,11 +468,13 @@ class PatrolRoutePlanner(object):
                                     ordered[idx + 1]['y'] - ordered[idx]['y'])
 
         meta = {
+            'strategy': strategy,
             'waypoint_count': len(ordered),
             'coverage_pct': round(100.0 * len(covered) / float(len(coarse_reach)), 1),
             'risk_coverage_pct': round(100.0 * covered_weight / max(total_weight, 1e-6), 1),
             'route_length_m': round(route_len, 2),
             'reachable_cells': len(coarse_reach),
             'semantic_anchors': len(clean_sem),
+            'marginal_gains_pct': marginal_gains,
         }
         return ordered, meta, 'ok'
