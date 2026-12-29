@@ -491,6 +491,251 @@ class TestV10100P0AuditFixes(unittest.TestCase):
                 self.assertGreater(final['executed_coverage_pct'], 0.0)
             elif mode_case == 'none_ok':
                 self.assertEqual(final['executed_coverage_pct'], 0.0)
+            self.assertEqual(final.get('executed_coverage_basis'),
+                             'reached_waypoints_360_los_theoretical')
+
+    def test_r1m1_producer_and_callback_fault_cases_never_trigger_neg_vis(self):
+        """R1-M1 Round-2 regression: unloaded/failed/patrol-only COCO, malformed items,
+        subthreshold detections, newer degraded frame, and missing/NaN scan_stamp must
+        all disable negative visibility and preserve 'ambiguous'."""
+        import ast
+        import copy
+        import datetime
+        import json
+        import pathlib
+        import threading
+        import time
+
+        g, grid, res = _make_symmetric_twin_grid()
+        lms = gps.extract_semantic_landmarks({
+            'refrigerator': [{'x': 5.6, 'y': 2.2, 'confidence': 0.9, 'obs_count': 30, 'verified': True}]
+        })
+        scan_left = _raycast_scan(g, res, 3.9, 2.2, 0.0)
+        scan_right = _raycast_scan(g, res, 12.1, 2.8, math.pi)
+
+        # 1) Producer-side detection_server.py AST-extracted real methods
+        det_src = (pathlib.Path(__file__).resolve().parents[1] / 'src' / 'detection_server.py').read_text(encoding='utf-8')
+        tree = ast.parse(det_src)
+        want_names = {'_json_result', '_commit_detection', 'run_detection'}
+        methods = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name in want_names]
+        self.assertEqual(len(methods), 3)
+        scope = {
+            'datetime': datetime.datetime, 'rospy': mock.Mock(),
+            'String': NS, 'copy': copy, 'time': time, 'json': json,
+        }
+        exec(compile(ast.Module(body=methods, type_ignores=[]), 'detection_server.py', 'exec'), scope)
+        DetStub = type('DetStub', (), {k: scope[k] for k in want_names})
+
+        for case in ('empty_model_list', 'raised_coco', 'only_fire', 'healthy_empty_control'):
+            n = ct.tcp.TcpControlServer()
+            n._ros_seconds = lambda: 100.0
+            frame = np.zeros((480, 640, 3), dtype='uint8')
+            f = DetStub()
+            f.current_frame = frame
+            f._capture_epoch = 1
+            f.model_generation = 1
+            f.model_lock = threading.RLock()
+            f.max_det = 32
+            f.max_capture_age_sec = 1.5
+            f._capture_age = lambda m: 0.10
+            f._parse_boxes = mock.Mock(return_value=0)
+            f.publish_alerts = mock.Mock()
+            f.detection_pub = NS(publish=n._yolo_detections_cb)
+            mdl = mock.Mock()
+            if case == 'raised_coco':
+                mdl.predict.side_effect = ValueError('forced predictor error')
+            else:
+                mdl.predict.return_value = [NS(boxes=None)]
+            if case == 'empty_model_list':
+                models = []
+            elif case == 'only_fire':
+                models = [('fire', mdl, 0.4)]
+            else:
+                models = [('coco', mdl, 0.4)]
+            meta = {
+                'publisher_session': 'audit', 'model_generation': 1, 'capture_epoch': 1,
+                'frame_id': 1, 'capture_stamp': 99.9,
+                'coco_loaded': any(k == 'coco' for k, _, _ in models),
+            }
+            annotated, dets = f.run_detection(
+                frame, models_snapshot=models, imgsz=640, fall_detector=mock.Mock(), frame_id=1)
+            self.assertTrue(f._commit_detection(annotated, dets, meta, mock.Mock()))
+            obs, vf, fm = n._collect_live_semantic_bundle(min_capture=99.0, scan_stamp=99.9)
+            diag = {}
+            prop, st, _ = gps.propose_global(
+                grid, scan_left if case != 'healthy_empty_control' else scan_right,
+                (0.0, 0.0, 0.0), semantic_landmarks=lms, live_observations=obs,
+                mode='semantic', diagnostics=diag, visual_frame_valid=vf)
+            if case == 'healthy_empty_control':
+                self.assertTrue(vf, 'healthy_empty_control must be valid: %s' % fm)
+                self.assertTrue(diag['neg_vis_allowed'])
+                self.assertEqual(st, 'accepted_semantic')
+                self.assertLess(math.hypot(prop['x'] - 12.1, prop['y'] - 2.8), 0.35)
+            else:
+                self.assertFalse(vf, '%s must be invalid: %s' % (case, fm))
+                self.assertFalse(diag['neg_vis_allowed'], '%s must disable neg_vis' % case)
+                self.assertIsNone(prop, '%s must not accept wrong room' % case)
+                self.assertEqual(st, 'ambiguous', '%s must stay ambiguous' % case)
+
+        # 2) Callback edge cases: no_coco, malformed_items, weak_fridge, older_then_degraded,
+        #    no_scan_stamp, nan_scan_stamp + positive controls
+        inputs = {
+            'positive_fridge': ([{'detections': [{'label': 'refrigerator', 'confidence': 0.9, 'bbox': [260, 120, 380, 360]}]}], 499.5, True),
+            'good_empty_control': ([{}], 499.5, True),
+            'invalid_control': ([{'frame_invalid': True}], 499.5, False),
+            'no_coco': ([{'coco_loaded': False}], 499.5, False),
+            'malformed_items': ([{'detections': [None, {}]}], 499.5, False),
+            'weak_fridge': ([{'detections': [{'label': 'refrigerator', 'confidence': 0.42, 'bbox': [260, 120, 380, 360]}]}], 499.5, False),
+            'older_then_degraded': ([{}, {'degraded': True}], 499.5, False),
+            'no_scan_stamp': ([{}], None, False),
+            'nan_scan_stamp': ([{}], float('nan'), False),
+        }
+        for cname, (frames, sc_stamp, exp_vf) in inputs.items():
+            n = ct.tcp.TcpControlServer()
+            n._ros_seconds = lambda: 500.0
+            n._paired_target_ranges = lambda cap, b: (1.70, 0.0, 1.70, 0.0, 0.0)
+            for i, fr in enumerate(frames):
+                pkt = {
+                    'publisher_session': 'probe', 'model_generation': 1, 'frame_id': 10 + i,
+                    'capture_stamp': 499.5 + 0.2 * i, 'capture_age_sec': 0.5 - 0.2 * i,
+                    'frame_width': 640, 'coco_loaded': True, 'coco_inference_ok': True,
+                    'detections': [],
+                }
+                pkt.update(fr)
+                n._yolo_detections_cb(NS(data=json.dumps(pkt)))
+            obs, vf, fm = n._collect_live_semantic_bundle(min_capture=499.2, scan_stamp=sc_stamp)
+            self.assertEqual(vf, exp_vf, '%s: got vf=%s meta=%s' % (cname, vf, fm))
+            if not exp_vf:
+                diag = {}
+                prop, st, _ = gps.propose_global(
+                    grid, scan_left, (0.0, 0.0, 0.0), semantic_landmarks=lms,
+                    live_observations=obs, mode='semantic', diagnostics=diag,
+                    visual_frame_valid=vf)
+                self.assertIsNone(prop, '%s must not accept' % cname)
+                self.assertEqual(st, 'ambiguous')
+                self.assertFalse(diag['neg_vis_allowed'])
+
+    def test_r1m2_post_turn_stale_and_pre_turn_scan_never_paired(self):
+        """R1-M2 Round-2 regression: after a peek turn ending at 103.0s, a pre-turn/stale
+        scan (102.9s) must NEVER be fed into propose_global; a fresh post-turn scan (103.4s) passes."""
+        for post_scan_stamp, expect_second_call in ((102.9, False), (103.4, True)):
+            n = ct.tcp.TcpControlServer()
+            t = [100.0, 99.9]
+            n.global_seed_mode = 'semantic'
+            n.reloc_max_peeks = 1
+            n._cancelled = lambda: False
+            n._ros_seconds = lambda: t[0]
+            n._read_semantic_map = lambda: {
+                'refrigerator': [{'x': 2.0, 'y': 2.0, 'confidence': 0.9, 'obs_count': 30, 'verified': True}]
+            }
+            n._laser_pose_in_base = lambda s: (0.0, 0.0, 0.0)
+            n._latest_grid = (10, 10, 0.05, 0.0, 0.0, [0] * 100)
+            n._latest_scan = NS(header=NS(stamp=NS(to_sec=lambda: t[1])))
+            n._scan_age = lambda: t[0] - t[1]
+            n._frame_age = lambda stamp: t[0] - stamp
+            n._yolo_history = [(99.95, [], 640)]
+            n._yolo_meta = {99.95: {'capture': 99.95}}
+
+            def _wait(dt):
+                t[0] += dt
+
+            n._wait_cancel = _wait
+
+            def _spin(angle, speed, trace):
+                trace.update(turn_end_ros_sec=103.0)
+                t[:] = [103.45, post_scan_stamp]
+                n._yolo_history = [(103.3, [], 640)]
+                n._yolo_meta = {103.3: {'capture': 103.3}}
+                return True
+
+            n._spin_angle = _spin
+            calls = []
+
+            def _obs(grid, scan, laser, **kw):
+                calls.append({
+                    'laser': scan.header.stamp.to_sec(),
+                    'age': round(n._scan_age(), 4),
+                    'vf': kw['visual_frame_valid'],
+                })
+                kw['diagnostics']['recommended_peek_rad'] = math.pi / 2.0
+                return None, 'ambiguous', 'probe'
+
+            with mock.patch('global_pose_seed.propose_global', side_effect=_obs), \
+                 mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                n._try_global_pose_seed()
+
+            if expect_second_call:
+                self.assertEqual(len(calls), 2, 'Fresh post-turn scan should run 2nd propose_global')
+                self.assertGreaterEqual(calls[1]['laser'], 103.0)
+                self.assertLessEqual(calls[1]['age'], 0.6)
+                self.assertTrue(calls[1]['vf'])
+            else:
+                self.assertEqual(len(calls), 1,
+                                 'Pre-turn/stale scan (102.9) must NOT reach 2nd propose_global: %s' % calls)
+
+    def test_r1m5_invalid_and_degraded_frames_blocked_in_docking_streak_and_handoff(self):
+        """R1-M5 Round-2 regression: degraded/frame_invalid/coco-not-ready frames with centered
+        couch boxes must never confirm docking, issue forward vx, pass _seen_streak_ok, or trigger handoff."""
+        import json
+        def _send_pkt(n, idx, ts, extra):
+            pkt = {
+                'publisher_session': 'audit', 'model_generation': 1, 'frame_id': idx,
+                'capture_stamp': ts, 'capture_age_sec': 0.01,
+                'frame_width': 640, 'frame_height': 480,
+                'coco_loaded': True, 'coco_inference_ok': True,
+                'detections': [{'label': 'couch', 'confidence': 0.91, 'bbox': [94, 100, 546, 405]}],
+            }
+            pkt.update(extra)
+            n._yolo_detections_cb(NS(data=json.dumps(pkt)))
+
+        for with_target in (False, True):
+            for dist in (0.90, 1.60):
+                for flags in ({}, {'degraded': True}, {'frame_invalid': True},
+                              {'coco_loaded': False}, {'coco_inference_ok': False}):
+                    n = ct.tcp.TcpControlServer()
+                    clk = [100.0, 0]
+                    n._ros_seconds = lambda: clk[0]
+                    n._cancelled = lambda: clk[0] >= 101.5
+                    n._health_ok = lambda: True
+                    n._heading_change = lambda cap: 0.0
+                    n._paired_target_ranges = lambda *args: (dist, clk[1], dist, 0.01, 0.02)
+                    if with_target:
+                        n._dock_map_target = (dist, 0.0)
+                        n.robot_pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+                        n._pose_fresh = lambda: True
+
+                    def _feed(dt):
+                        clk[0] += 0.21
+                        clk[1] += 1
+                        _send_pkt(n, clk[1], clk[0] - 0.01, flags)
+
+                    n._wait_cancel = _feed
+                    with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: clk[0]):
+                        _feed(0)
+                        ok, detail = n._visual_servo_dock('沙发', ['couch'])
+                        streak_ok, _ = n._seen_streak_ok(['couch'])
+                        ho_streak, _, _ = n._handoff_track(['couch'])
+                    max_vx = max([m.linear.x for m in n.cmd_vel_pub.msgs] + [0.0])
+                    if flags:
+                        self.assertFalse(ok, 'Invalid flags=%s dist=%.2f must fail dock: %s' % (flags, dist, detail))
+                        self.assertEqual(max_vx, 0.0, 'Invalid flags=%s dist=%.2f must emit zero vx' % (flags, dist))
+                        self.assertFalse(streak_ok, 'Invalid flags=%s must fail _seen_streak_ok' % flags)
+                        self.assertEqual(ho_streak, 0, 'Invalid flags=%s must block _handoff_track' % flags)
+                    elif dist == 0.90:
+                        self.assertTrue(ok, 'Healthy positive control at 0.90m must dock: %s' % detail)
+                        self.assertTrue(streak_ok)
+                        self.assertGreaterEqual(ho_streak, 3)
+
+    def test_zero_angle_spin_publishes_zero_twist(self):
+        """_spin_angle(0) must actually publish a zero Twist when recording zero_vel_published=True."""
+        n = ct.tcp.TcpControlServer()
+        calls = []
+        n.cmd_vel_pub.publish = calls.append
+        tr = {}
+        self.assertTrue(n._spin_angle(0.0, trace=tr))
+        self.assertTrue(tr['zero_vel_published'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0].linear.x, calls[0].angular.z), (0.0, 0.0))
 
 
 if __name__ == '__main__':

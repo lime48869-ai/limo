@@ -3,12 +3,15 @@
 !/logs/.gitkeep
 /maps/*
 !/maps/.gitkeep
-/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/map10820.npz
+!/tests/fixtures/semantic_map10819.json
 *.pt
 *.weights
 *.bag
 *.log
 *.npz
+!/tests/fixtures/map10820.npz
 __pycache__/
 *.pyc
 .env*

@@ -652,13 +652,29 @@ class DetectionServer(object):
             return frame, [], meta
 
     def _json_result(self, frame, detections, meta):
+        run_st = getattr(self, '_last_run_status', None)
+        matched_run = (isinstance(run_st, dict)
+                       and run_st.get('frame_id') == meta.get('frame_id'))
+        coco_loaded = meta.get('coco_loaded')
+        if coco_loaded is None and matched_run:
+            coco_loaded = bool(run_st.get('coco_ran', False))
+        if matched_run:
+            coco_inference_ok = bool(run_st.get('coco_ok', False))
+            degraded = bool(meta.get('degraded', False)) or bool(run_st.get('inference_error', False))
+        else:
+            coco_inference_ok = (bool(meta['coco_inference_ok']) if 'coco_inference_ok' in meta
+                                 else (bool(coco_loaded) if coco_loaded is not None else None))
+            degraded = bool(meta.get('degraded', False))
         return {'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'danger_count': sum(1 for d in detections if d['danger']),
                 'detections': detections, 'frame_width': int(frame.shape[1]),
                 'frame_height': int(frame.shape[0]), 'frame_id': int(meta['frame_id']),
                 'capture_stamp': meta['capture_stamp'],
                 'capture_age_sec': self._capture_age(meta),
-                'coco_loaded': meta.get('coco_loaded'),
+                'coco_loaded': coco_loaded,
+                'coco_inference_ok': coco_inference_ok,
+                'degraded': degraded,
+                'frame_invalid': bool(meta.get('frame_invalid', False)),
                 'model_generation': int(meta['model_generation']),
                 'publisher_session': meta['publisher_session']}
 
@@ -807,26 +823,45 @@ class DetectionServer(object):
                 imgsz = self.imgsz
         fall_detector = self.fall if fall_detector is None else fall_detector
         if not models_snapshot:
+            self._last_run_status = {
+                'frame_id': frame_id,
+                'coco_ran': False,
+                'coco_ok': False,
+                'inference_error': False,
+            }
             return annotated, detections
 
+        coco_ran = False
+        coco_ok = False
+        inference_error = False
         for kind, model, conf in models_snapshot:
+            if kind == 'coco':
+                coco_ran = True
             try:
                 results = model.predict(frame, imgsz=imgsz, conf=conf,
                                         iou=0.45, max_det=self.max_det, verbose=False)
+                result = results[0]
+                if kind == 'fall':
+                    det_id = self._parse_pose(result, annotated, detections, det_id,
+                                              fall_detector=fall_detector, frame_id=frame_id)
+                else:
+                    det_id = self._parse_boxes(kind, model, result, annotated, detections, det_id,
+                                               frame_id=frame_id)
+                if kind == 'coco':
+                    coco_ok = True
             except Exception as e:
+                inference_error = True
                 rospy.logwarn_throttle(10, "[%s] 推理异常: %s", kind, str(e))
                 if kind == 'fall':
                     fall_detector.evaluate([], [], [], frame_id=frame_id)
                 continue
-            result = results[0]
 
-            if kind == 'fall':
-                det_id = self._parse_pose(result, annotated, detections, det_id,
-                                          fall_detector=fall_detector, frame_id=frame_id)
-            else:
-                det_id = self._parse_boxes(kind, model, result, annotated, detections, det_id,
-                                           frame_id=frame_id)
-
+        self._last_run_status = {
+            'frame_id': frame_id,
+            'coco_ran': coco_ran,
+            'coco_ok': coco_ok,
+            'inference_error': inference_error,
+        }
         return annotated, detections
 
     def _parse_boxes(self, kind, model, result, annotated, detections, det_id, frame_id=None):

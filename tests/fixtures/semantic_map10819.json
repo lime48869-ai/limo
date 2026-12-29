@@ -1,0 +1,178 @@
+{
+  "_meta": {
+    "version": "v10.7.0",
+    "producer_version": "v10.8.17",
+    "diagnostics": {
+      "scan_capture_sync": 5,
+      "accepted_frame": 61,
+      "class_or_confidence": 18,
+      "projected_object": 11,
+      "projection_missing_range_or_origin": 1
+    },
+    "projection_version": "v10.7.0",
+    "coordinate_convention": {
+      "axes": "x_forward_y_left_z_up",
+      "yaw": "radians_ccw_left_positive",
+      "image_bearing": "left_positive_unless_image_mirrored",
+      "object_frame": "S_if_origin_offset_enabled_else_map",
+      "laser_base_yaw": "radians",
+      "camera_laser_yaw_deg": "degrees"
+    },
+    "coordinate_frame": "S",
+    "origin_offset_enabled": true,
+    "map_frame": "map",
+    "base_frame": "base_link",
+    "slam": "cartographer",
+    "image_mirrored": false,
+    "camera_laser_yaw_deg": 0.0,
+    "laser_base_x": 0.0,
+    "laser_base_y": 0.0,
+    "laser_base_yaw": 0.0,
+    "map_type": "layered_topometric",
+    "metric_map": "maps/home_map.pgm",
+    "rtabmap_db": "maps/rtabmap.db",
+    "origin_offset": {
+      "x": -0.0,
+      "y": -0.004,
+      "yaw": 0.008
+    }
+  },
+  "chair": [
+    {
+      "id": "chair_1",
+      "x": -0.139,
+      "y": 1.53,
+      "z": 0.45,
+      "yaw": -1.513,
+      "size": {
+        "w": 0.45,
+        "d": 0.45,
+        "h": 0.9
+      },
+      "radius": 0.2,
+      "region_radius": 0.2,
+      "confidence": 0.85,
+      "obs_count": 3,
+      "unique_obs_count": 3,
+      "position_std": 0.148,
+      "obs_span_sec": 40.74,
+      "timestamp": 1793673826.8147333,
+      "first_seen": 1793673786.0700092,
+      "last_seen_pose": {
+        "x": -0.213,
+        "y": -0.065,
+        "yaw": 1.817
+      },
+      "candidate": true,
+      "verified": false,
+      "layer": 1,
+      "mobility": "movable",
+      "localization_reference": false,
+      "requires_visual_confirmation": true,
+      "approach_bearing": -0.335
+    },
+    {
+      "id": "chair_2",
+      "x": -0.148,
+      "y": 1.04,
+      "z": 0.45,
+      "yaw": -1.526,
+      "size": {
+        "w": 0.45,
+        "d": 0.45,
+        "h": 0.9
+      },
+      "radius": 0.2,
+      "region_radius": 0.2,
+      "confidence": 0.94,
+      "obs_count": 3,
+      "unique_obs_count": 3,
+      "position_std": 0.054,
+      "obs_span_sec": 43.1,
+      "timestamp": 1793673830.2190328,
+      "first_seen": 1793673787.1217911,
+      "last_seen_pose": {
+        "x": -0.249,
+        "y": 0.162,
+        "yaw": 1.82
+      },
+      "candidate": true,
+      "verified": false,
+      "layer": 1,
+      "mobility": "movable",
+      "localization_reference": false,
+      "requires_visual_confirmation": true,
+      "approach_bearing": -0.325
+    }
+  ],
+  "refrigerator": [
+    {
+      "id": "refrigerator_1",
+      "x": 0.111,
+      "y": 0.306,
+      "z": 0.9,
+      "yaw": -1.924,
+      "size": {
+        "w": 0.7,
+        "d": 0.7,
+        "h": 1.8
+      },
+      "radius": 0.35,
+      "region_radius": 0.35,
+      "confidence": 0.8,
+      "obs_count": 1,
+      "unique_obs_count": 1,
+      "position_std": 0.0,
+      "obs_span_sec": 0.0,
+      "timestamp": 1793673787.1217911,
+      "first_seen": 1793673787.1217911,
+      "last_seen_pose": {
+        "x": -0.003,
+        "y": -0.002,
+        "yaw": 1.562
+      },
+      "candidate": true,
+      "verified": false,
+      "layer": 2,
+      "mobility": "stable",
+      "localization_reference": false,
+      "requires_visual_confirmation": true,
+      "approach_bearing": -0.345
+    }
+  ],
+  "tv": [
+    {
+      "id": "tv_1",
+      "x": -0.833,
+      "y": 0.11,
+      "z": 0.275,
+      "yaw": -0.151,
+      "size": {
+        "w": 0.9,
+        "d": 0.08,
+        "h": 0.55
+      },
+      "radius": 0.25,
+      "region_radius": 0.25,
+      "confidence": 0.69,
+      "obs_count": 2,
+      "unique_obs_count": 2,
+      "position_std": 0.021,
+      "obs_span_sec": 1.01,
+      "timestamp": 1793673792.1589558,
+      "first_seen": 1793673791.145861,
+      "last_seen_pose": {
+        "x": -0.025,
+        "y": -0.013,
+        "yaw": -2.939
+      },
+      "candidate": true,
+      "verified": false,
+      "layer": 2,
+      "mobility": "stable",
+      "localization_reference": false,
+      "requires_visual_confirmation": true,
+      "approach_bearing": -0.335
+    }
+  ]
+}
