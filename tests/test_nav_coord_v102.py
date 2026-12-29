@@ -245,7 +245,8 @@ def yolo(label="refrigerator", cx=320.0, fw=640.0):
             "frame_width": fw,
             "frame_id": _frame_seq[0], "capture_stamp": _capture_start + _frame_seq[0] * 0.0001,
             "capture_age_sec": 0.0, "model_generation": 1,
-            "publisher_session": "test-session"}
+            "publisher_session": "test-session",
+            "coco_loaded": True, "coco_inference_ok": True}
     return types.SimpleNamespace(data=json.dumps(data))
 
 

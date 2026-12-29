@@ -148,7 +148,8 @@ def ray_visible(cells, w, h, res, ox, oy, x0, y0, x1, y1, margin=0.35):
 
 
 def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, res, ox, oy,
-                              include_movable=False, use_neg_vis=True, fov_half_deg=26.0):
+                              include_movable=False, use_neg_vis=True, fov_half_deg=26.0,
+                              suppressed_neg_labels=None):
     """Score a candidate pose (x, y, yaw) against live monocular YOLO observations
     using both Positive and Negative IDF-weighted semantic visibility likelihoods.
 
@@ -229,12 +230,13 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
 
     # Negative Semantic Visibility Likelihood: penalize predicting an unoccluded
     # unique/high-IDF landmark right in front of the camera when none was observed.
+    suppressed = set(canonical_label(c) for c in (suppressed_neg_labels or ()) if canonical_label(c))
     neg_pen = 0.0
     if use_neg_vis:
         fov_rad = math.radians(max(10.0, min(32.0, float(fov_half_deg))))
         for lm in landmarks:
             w_lm = float(lm.get('weight', 0.0))
-            if w_lm < 0.55 or lm['label'] in seen_cats:
+            if w_lm < 0.55 or lm['label'] in seen_cats or lm['label'] in suppressed:
                 continue
             dx = lm['x'] - rx
             dy = lm['y'] - ry
@@ -256,7 +258,7 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
 
 
 def score_semantic_hsmcl(pose, live_observations, landmarks, cells, w, h, res, ox, oy,
-                         fov_half_deg=28.0, use_neg_vis=True):
+                         fov_half_deg=28.0, use_neg_vis=True, suppressed_neg_labels=None):
     """External Baseline B: Semantic visibility likelihood inspired by Zimmerman et al.
     (IEEE RA-L 2023, HSMCL Section III-D), adapted to identical 2D map, sparse semantic
     landmarks, and live monocular bearing/range observations.
@@ -314,10 +316,11 @@ def score_semantic_hsmcl(pose, live_observations, landmarks, cells, w, h, res, o
             matched += 1
         pos_terms.append(best - 0.25)
     pos_score = (sum(pos_terms) / float(len(pos_terms))) if pos_terms else 0.0
+    suppressed = set(canonical_label(c) for c in (suppressed_neg_labels or ()) if canonical_label(c))
     neg_pen = 0.0
     if use_neg_vis:
         for lm in landmarks:
-            if lm['label'] in seen_cats:
+            if lm['label'] in seen_cats or lm['label'] in suppressed:
                 continue
             dx, dy = lm['x'] - rx, lm['y'] - ry
             exp_r = math.hypot(dx, dy)
@@ -534,7 +537,7 @@ def _distinct(a, b, dist_tol=0.50, yaw_tol=0.40):
 def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(),
                    mode='semantic', cancelled=lambda: False, diagnostics=None,
                    visual_frame_valid=None, use_neg_vis=None, peek_policy='recommended',
-                   peek_seed=0, use_bearing_bins=True):
+                   peek_seed=0, use_bearing_bins=True, suppressed_neg_labels=None):
     """Global multi-resolution correlative scan matching + optional semantic disambiguation.
 
     Returns (proposal_dict_or_None, status, detail).
@@ -785,11 +788,12 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         if hsmcl_mode:
             sem_s, sem_m = score_semantic_hsmcl(
                 pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
-                use_neg_vis=neg_vis_allowed)
+                use_neg_vis=neg_vis_allowed, suppressed_neg_labels=suppressed_neg_labels)
         else:
             sem_s, sem_m = score_semantic_hypothesis(
                 pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
-                include_movable=naive_sem, use_neg_vis=neg_vis_allowed)
+                include_movable=naive_sem, use_neg_vis=neg_vis_allowed,
+                suppressed_neg_labels=suppressed_neg_labels)
         total = geo_s + lambda_sem * sem_s
         scored.append((total, geo_s, sem_s, sem_m, frac, pose))
     scored.sort(key=lambda item: item[0], reverse=True)

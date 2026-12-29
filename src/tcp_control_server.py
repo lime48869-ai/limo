@@ -1899,16 +1899,59 @@ class TcpControlServer(object):
         return False
 
     @staticmethod
-    def _frame_invalid_reason(meta):
-        """Return non-None fault reason if a cached YOLO frame cannot be trusted."""
+    def _valid_det_item(det_item, fw=None):
+        """Strict item-level validation for /yolo_detections entries (v10.11.1 R1-M1)."""
+        if not isinstance(det_item, dict):
+            return False
+        lbl = str(det_item.get('label', det_item.get('class_name', ''))).strip()
+        if not lbl:
+            return False
+        if 'confidence' not in det_item:
+            return False
+        raw_c = det_item.get('confidence')
+        if isinstance(raw_c, bool):
+            return False
+        try:
+            conf = float(raw_c)
+        except (ValueError, TypeError):
+            return False
+        if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+            return False
+        bb = det_item.get('bbox')
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            return False
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bb]
+        except (ValueError, TypeError):
+            return False
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            return False
+        if x2 <= x1 or y2 <= y1:
+            return False
+        if fw is not None and math.isfinite(float(fw)) and float(fw) > 1.0:
+            if x1 < 0.0 or x2 > float(fw) + 1e-6 or y1 < 0.0:
+                return False
+        return True
+
+    def _frame_invalid_reason(self, meta):
+        """Return non-None fault reason if a cached YOLO frame cannot be trusted (v10.11.1 R1-M1/M5)."""
         if not isinstance(meta, dict):
             return None
         if meta.get('frame_invalid') or meta.get('degraded'):
             return 'degraded_or_invalid'
-        if meta.get('coco_loaded') is False or meta.get('coco_inference_ok') is False:
-            return 'coco_not_ready'
         if meta.get('malformed_detections'):
             return 'malformed_detections'
+        cl = meta.get('coco_loaded', None)
+        ci = meta.get('coco_inference_ok', None)
+        # Reject explicit non-True values (False, 0, empty string, etc.)
+        if 'coco_loaded' in meta and cl is not None and not (type(cl) is bool and cl is True):
+            return 'coco_not_ready'
+        if 'coco_inference_ok' in meta and ci is not None and not (type(ci) is bool and ci is True):
+            return 'coco_not_ready'
+        # Under production metadata contract, require explicit boolean True on both flags.
+        if getattr(self, 'require_detection_metadata', True) and meta.get('metadata_present'):
+            if not (type(cl) is bool and cl is True and type(ci) is bool and ci is True):
+                return 'coco_not_ready'
         return None
 
     @staticmethod
@@ -2013,50 +2056,58 @@ class TcpControlServer(object):
                     'frame_valid': False, 'reason': 'invalid_scan_stamp', 'capture_stamp': None,
                 }
             out = []
-            has_subthreshold = False
+            suppressed_neg = set()
+            has_weighted_landmark = False
+            try:
+                from global_pose_seed import canonical_label as _gps_canon, STATIC_TIER_WEIGHT as _gps_static_w
+            except Exception:
+                _gps_canon = lambda x: str(x or '').strip().lower()
+                _gps_static_w = {}
             for det in dets or []:
-                if not isinstance(det, dict):
+                if not self._valid_det_item(det, fw):
                     return [], False, {
-                        'frame_valid': False, 'reason': 'malformed_detections', 'capture_stamp': None,
+                        'frame_valid': False, 'reason': 'malformed_detections',
+                        'capture_stamp': capture, 'frame_id': meta.get('id'),
                     }
                 lbl = str(det.get('label', det.get('class_name', ''))).strip().lower()
-                try:
-                    conf = float(det.get('confidence', 0.0))
-                except (ValueError, TypeError):
-                    return [], False, {
-                        'frame_valid': False, 'reason': 'malformed_detections', 'capture_stamp': None,
-                    }
-                if not lbl or not math.isfinite(conf):
-                    return [], False, {
-                        'frame_valid': False, 'reason': 'malformed_detections', 'capture_stamp': None,
-                    }
+                conf = float(det['confidence'])
+                canon_lbl = _gps_canon(lbl)
                 if conf < 0.45:
                     if conf >= 0.20:
-                        has_subthreshold = True
+                        suppressed_neg.add(canon_lbl or lbl)
                     continue
                 seen, opt_b, _ = target_bearing_from_detections([det], [lbl], fw, hfov)
                 if not seen or opt_b is None or not math.isfinite(opt_b):
-                    continue
+                    return [], False, {
+                        'frame_valid': False, 'reason': 'malformed_detections',
+                        'capture_stamp': capture, 'frame_id': meta.get('id'),
+                    }
                 base_b = self._camera_to_base_bearing(opt_b)
                 rng = None
                 if capture is not None:
                     d_cap, _, d_cur, _, _ = self._paired_target_ranges(capture, base_b)
                     rng = d_cap if d_cap is not None else d_cur
+                if canon_lbl in _gps_static_w:
+                    has_weighted_landmark = True
                 out.append({'label': lbl, 'bearing': base_b, 'confidence': conf, 'range': rng})
-            if not out and has_subthreshold:
+            if suppressed_neg and not has_weighted_landmark:
                 return [], False, {
                     'frame_valid': False,
                     'reason': 'uncertain_subthreshold',
                     'capture_stamp': capture,
+                    'frame_id': meta.get('id'),
+                    'suppressed_neg_labels': sorted(suppressed_neg),
                     'frame_age_sec': round(age, 3),
                     'scan_dt_sec': round(scan_dt, 3) if scan_dt is not None else None,
                     'n_raw_dets': len(dets or ()),
-                    'n_valid_obs': 0,
+                    'n_valid_obs': len(out),
                 }
             return out, True, {
                 'frame_valid': True,
                 'reason': 'ok',
                 'capture_stamp': capture,
+                'frame_id': meta.get('id'),
+                'suppressed_neg_labels': sorted(suppressed_neg),
                 'frame_age_sec': round(age, 3),
                 'scan_dt_sec': round(scan_dt, 3) if scan_dt is not None else None,
                 'n_raw_dets': len(dets or ()),
@@ -2115,36 +2166,79 @@ class TcpControlServer(object):
         peek_seed = int(getattr(self, 'reloc_peek_seed', 0))
         use_neg_cfg = bool(getattr(self, 'reloc_use_neg_vis', True)) and (mode in ('semantic', 'hsmcl'))
         use_bins = bool(getattr(self, 'reloc_use_bearing_bins', True))
+        carried_pair = None
         for step_idx in range(max_peeks + 1):
             if self._cancelled():
                 return False
-            scan, scan_stamp, scan_age = self._wait_fresh_scan(
-                min_stamp=min_capture, max_age=0.6, timeout=1.5)
+            scan = scan_stamp = None
+            live_obs = []
+            frame_valid = False
+            frame_meta = {'frame_valid': False, 'reason': 'geo_only'}
+            reused_carried = False
+            if carried_pair is not None:
+                c_scan, c_stamp, c_obs, c_valid, c_meta = carried_pair
+                carried_pair = None
+                c_ros_age = (self._ros_seconds() - float(c_stamp)) if c_stamp is not None else float('inf')
+                c_min_ok = (min_capture is None) or (c_stamp is not None and float(c_stamp) >= float(min_capture))
+                if (c_scan is not None and math.isfinite(c_ros_age) and 0.0 <= c_ros_age <= 0.6
+                        and self._scan_age() <= 0.6 and c_min_ok):
+                    scan, scan_stamp = c_scan, c_stamp
+                    live_obs, frame_valid, frame_meta = c_obs, c_valid, c_meta
+                    reused_carried = True
+            if not reused_carried:
+                scan, scan_stamp, scan_age = self._wait_fresh_scan(
+                    min_stamp=min_capture, max_age=0.6, timeout=1.5)
+                if scan is None:
+                    rospy.logwarn('[全局定位10828] step=%d 缺少新鲜/转后激光扫描(min_stamp=%s, scan_stamp=%s, age=%.3f)，中止匹配',
+                                  step_idx, min_capture, scan_stamp, scan_age if math.isfinite(scan_age) else -1.0)
+                    if step_idx == 0:
+                        return False
+                    break
+                if use_sem:
+                    live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
+                        min_capture=min_capture, scan_stamp=scan_stamp)
+                    if step_idx == 0 and landmarks and not frame_valid:
+                        for _ in range(5):
+                            if self._cancelled():
+                                return False
+                            self._wait_cancel(0.12)
+                            scan2, scan_stamp2, _ = self._wait_fresh_scan(
+                                min_stamp=min_capture, max_age=0.6, timeout=0.2)
+                            if scan2 is not None:
+                                scan, scan_stamp = scan2, scan_stamp2
+                            live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
+                                min_capture=min_capture, scan_stamp=scan_stamp)
+                            if frame_valid:
+                                break
+            # R1-M2 strict pre-match scan freshness re-verification (never pass a scan that went stale while waiting for camera!)
+            scan_ros_age = (self._ros_seconds() - float(scan_stamp)) if scan_stamp is not None else float('inf')
+            scan_still_fresh = (
+                scan is not None
+                and math.isfinite(scan_ros_age) and 0.0 <= scan_ros_age <= 0.6
+                and self._scan_age() <= 0.6
+                and (min_capture is None or (scan_stamp is not None and float(scan_stamp) >= float(min_capture)))
+            )
+            if not scan_still_fresh:
+                scan_ref, stamp_ref, age_ref = self._wait_fresh_scan(
+                    min_stamp=min_capture, max_age=0.6, timeout=0.05)
+                if scan_ref is None:
+                    rospy.logwarn('[全局定位10828] step=%d 匹配前激光已过期(stamp=%s, ros_age=%.3f, scan_age=%.3f)，中止匹配',
+                                  step_idx, scan_stamp,
+                                  scan_ros_age if math.isfinite(scan_ros_age) else -1.0,
+                                  age_ref if math.isfinite(age_ref) else -1.0)
+                    if step_idx == 0:
+                        return False
+                    break
+                scan, scan_stamp = scan_ref, stamp_ref
+                if use_sem:
+                    live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
+                        min_capture=min_capture, scan_stamp=scan_stamp)
             laser = self._laser_pose_in_base(scan) if scan is not None else None
             if scan is None or laser is None:
-                rospy.logwarn('[全局定位10828] step=%d 缺少新鲜/转后激光扫描(min_stamp=%s, scan_stamp=%s, age=%.3f)，中止匹配',
-                              step_idx, min_capture, scan_stamp, scan_age if math.isfinite(scan_age) else -1.0)
                 if step_idx == 0:
                     return False
                 break
-            if use_sem:
-                live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
-                    min_capture=min_capture, scan_stamp=scan_stamp)
-                if step_idx == 0 and landmarks and not frame_valid:
-                    for _ in range(5):
-                        if self._cancelled():
-                            return False
-                        self._wait_cancel(0.12)
-                        scan2, scan_stamp2, _ = self._wait_fresh_scan(
-                            min_stamp=min_capture, max_age=0.6, timeout=0.2)
-                        if scan2 is not None:
-                            scan, scan_stamp = scan2, scan_stamp2
-                        live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
-                            min_capture=min_capture, scan_stamp=scan_stamp)
-                        if frame_valid:
-                            break
-            else:
-                live_obs, frame_valid, frame_meta = [], False, {'frame_valid': False, 'reason': 'geo_only'}
+            used_scan_seq = getattr(getattr(scan, 'header', None), 'seq', None)
             try:
                 proposal, status, detail = propose_global(
                     grid, scan, laser,
@@ -2157,11 +2251,22 @@ class TcpControlServer(object):
                     use_neg_vis=use_neg_cfg,
                     peek_policy=peek_policy,
                     peek_seed=peek_seed + step_idx,
-                    use_bearing_bins=use_bins)
+                    use_bearing_bins=use_bins,
+                    suppressed_neg_labels=frame_meta.get('suppressed_neg_labels'))
             except (ValueError, TypeError, AttributeError, IndexError, KeyError) as exc:
                 rospy.logwarn('[全局定位10828] 匹配异常: %s', str(exc))
                 return False
             diag['frame_meta'] = frame_meta
+            diag['used_scan_stamp'] = scan_stamp
+            diag['used_scan_seq'] = used_scan_seq
+            diag['used_frame_id'] = frame_meta.get('frame_id')
+            diag['used_capture_stamp'] = frame_meta.get('capture_stamp')
+            if step_idx > 0 and peek_traces:
+                peek_traces[-1]['matched_scan_stamp'] = scan_stamp
+                peek_traces[-1]['matched_scan_seq'] = used_scan_seq
+                peek_traces[-1]['matched_frame_id'] = frame_meta.get('frame_id')
+                peek_traces[-1]['matched_capture_stamp'] = frame_meta.get('capture_stamp')
+                peek_traces[-1]['reused_captured_pair'] = bool(reused_carried)
             rospy.loginfo('[全局定位10828] step=%d mode=%s status=%s obs=%d vf=%s(%s) lms=%d %s',
                           step_idx, mode, status, len(live_obs), frame_valid,
                           frame_meta.get('reason', ''), len(landmarks), detail)
@@ -2197,17 +2302,20 @@ class TcpControlServer(object):
             post_scan, post_scan_stamp, _ = self._wait_fresh_scan(
                 min_stamp=min_capture, max_age=0.6, timeout=1.2)
             wait_end = time.monotonic() + 1.4
+            post_obs = []
             post_valid = False
             post_meta = {}
             while time.monotonic() < wait_end and not self._cancelled():
                 if post_scan is None:
                     post_scan, post_scan_stamp, _ = self._wait_fresh_scan(
                         min_stamp=min_capture, max_age=0.6, timeout=0.1)
-                _, post_valid, post_meta = self._collect_live_semantic_bundle(
+                post_obs, post_valid, post_meta = self._collect_live_semantic_bundle(
                     min_capture=min_capture, scan_stamp=post_scan_stamp)
                 if post_valid and post_scan is not None:
                     break
                 self._wait_cancel(0.1)
+            if post_scan is not None:
+                carried_pair = (post_scan, post_scan_stamp, post_obs, post_valid, post_meta)
             peek_traces.append({
                 'peek_index': peeks, 'policy': peek_policy,
                 'recommended_rad': round(peek_rad, 4),
@@ -2215,7 +2323,9 @@ class TcpControlServer(object):
                 'turn_ok': True, 'turn_trace': turn_trace,
                 'post_turn_scan_valid': bool(post_scan is not None),
                 'post_turn_scan_stamp': post_scan_stamp,
+                'post_turn_scan_seq': getattr(getattr(post_scan, 'header', None), 'seq', None) if post_scan is not None else None,
                 'post_turn_frame_valid': bool(post_valid),
+                'post_turn_frame_id': post_meta.get('frame_id'),
                 'post_turn_frame_stamp': post_meta.get('capture_stamp'),
                 'post_turn_frame_reason': post_meta.get('reason'),
             })
@@ -2539,17 +2649,17 @@ class TcpControlServer(object):
         """订阅 detection_server 发布的 /yolo_detections (std_msgs/String JSON)。
         格式：{detections:[{label/class_name, confidence, bbox:[x1,y1,x2,y2]}], frame_width}
         仅缓存最近 N 帧，供到达状态机滑动窗口判断。
+        v10.11.1 (R1-M1/M5): 较新的降质/畸形包(含 detections=null 或推理状态缺失/失败)
+        必须写入失效墓碑帧以立刻截断旧有效帧的连续票与对接前进，绝不静默保留旧帧。
         """
         try:
             data = json.loads(msg.data)
         except Exception:
             return
+        if not isinstance(data, dict):
+            self._data_reason = '检测格式错误'
+            return
         try:
-            if not isinstance(data, dict) or not isinstance(data.get('detections'), list):
-                raise ValueError('检测格式错误')
-            fw = float(data.get('frame_width', 640.0))
-            if not math.isfinite(fw) or fw <= 1:
-                raise ValueError('无效画面宽度')
             session, generation, frame = (data.get(k) for k in ('publisher_session', 'model_generation', 'frame_id'))
             metadata = all(k in data for k in ('publisher_session', 'model_generation', 'frame_id', 'capture_stamp', 'capture_age_sec'))
             if not metadata and self.require_detection_metadata:
@@ -2566,6 +2676,15 @@ class TcpControlServer(object):
                 age = max(age, ros_age, 0.0)
             else:
                 capture, age = None, 0.0
+
+            raw_dets = data.get('detections')
+            dets_is_list = isinstance(raw_dets, list)
+            try:
+                fw = float(data.get('frame_width', 640.0))
+                fw_ok = math.isfinite(fw) and fw > 1.0
+            except (ValueError, TypeError):
+                fw, fw_ok = 0.0, False
+
             with self._yolo_lock:
                 if metadata:
                     if session in self._retired_sessions:
@@ -2592,35 +2711,33 @@ class TcpControlServer(object):
                 stamp = time.time()
                 if self._yolo_history and stamp <= self._yolo_history[-1][0]:
                     stamp = self._yolo_history[-1][0] + max(1e-6, abs(stamp) * 2.**-51)
-                malformed_dets = False
-                for det_item in data['detections']:
-                    if not isinstance(det_item, dict):
-                        malformed_dets = True
-                        break
-                    lbl_item = str(det_item.get('label', det_item.get('class_name', ''))).strip()
-                    if not lbl_item:
-                        malformed_dets = True
-                        break
-                    if 'confidence' in det_item:
-                        try:
-                            if not math.isfinite(float(det_item['confidence'])):
-                                malformed_dets = True
-                                break
-                        except (ValueError, TypeError):
+
+                malformed_dets = (not dets_is_list) or (not fw_ok)
+                dets_store = raw_dets if dets_is_list else []
+                if dets_is_list and fw_ok:
+                    for det_item in raw_dets:
+                        if not self._valid_det_item(det_item, fw):
                             malformed_dets = True
                             break
-                self._yolo_history.append((stamp, data['detections'], fw))
-                self._yolo_meta[stamp] = {
+                meta_entry = {
                     'id': oid, 'capture': capture, 'age': age, 'received': now,
+                    'metadata_present': bool(metadata),
                     'degraded': bool(data.get('degraded', False)),
-                    'frame_invalid': bool(data.get('frame_invalid', False)),
-                    'coco_loaded': data.get('coco_loaded', None),
-                    'coco_inference_ok': data.get('coco_inference_ok', None),
+                    'frame_invalid': bool(data.get('frame_invalid', False)) or malformed_dets,
                     'malformed_detections': bool(malformed_dets),
                 }
+                if 'coco_loaded' in data:
+                    meta_entry['coco_loaded'] = data.get('coco_loaded')
+                if 'coco_inference_ok' in data:
+                    meta_entry['coco_inference_ok'] = data.get('coco_inference_ok')
+                self._yolo_history.append((stamp, dets_store, fw if fw_ok else 0.0))
+                self._yolo_meta[stamp] = meta_entry
                 while len(self._yolo_history) > self._yolo_history_max:
                     self._yolo_meta.pop(self._yolo_history.pop(0)[0], None)
-                self._data_reason = ''
+                if malformed_dets:
+                    self._data_reason = '检测格式错误' if not dets_is_list else ('无效画面宽度' if not fw_ok else '检测项畸形')
+                else:
+                    self._data_reason = ''
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             self._data_reason = str(exc)
 

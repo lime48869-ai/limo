@@ -120,7 +120,7 @@ class NavigationAudit(unittest.TestCase):
         for i in (1,2,3):
             n._yolo_detections_cb(NS(data=json.dumps(dict(publisher_session='cam',model_generation=1,
                 frame_id=i,capture_stamp=99.+.2*i,capture_age_sec=1.-.2*i,
-                frame_width=640,detections=[bad, good]))))
+                frame_width=640,coco_loaded=True,coco_inference_ok=True,detections=[bad, good]))))
         count,bearing,capture=n._handoff_track(['refrigerator'])
         self.assertEqual(count,3)
         self.assertAlmostEqual(bearing,0.)

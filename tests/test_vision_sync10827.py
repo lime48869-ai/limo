@@ -107,7 +107,8 @@ class BridgeEvidence(unittest.TestCase):
     def frame(self, number, capture, generation=1, seen=True):
         packet = dict(publisher_session='A', model_generation=generation, frame_id=number,
                       capture_stamp=capture, capture_age_sec=max(0., self.now-capture),
-                      frame_width=640, detections=[perception.MapperReliability.det(160)] if seen else [])
+                      frame_width=640, coco_loaded=True, coco_inference_ok=True,
+                      detections=[perception.MapperReliability.det(160)] if seen else [])
         self.n._yolo_detections_cb(NS(data=json.dumps(packet)))
 
     def enter(self, params):

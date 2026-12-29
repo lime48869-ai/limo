@@ -11,6 +11,7 @@
   4. P0-C (R3-M2): Honest patrol terminal states (completed / partial / error),
      executed vs planned coverage separation, and uniform_risk_off ablation.
 """
+import json
 import math
 import os
 import sys
@@ -736,6 +737,165 @@ class TestV10100P0AuditFixes(unittest.TestCase):
         self.assertTrue(tr['zero_vel_published'])
         self.assertEqual(len(calls), 1)
         self.assertEqual((calls[0].linear.x, calls[0].angular.z), (0.0, 0.0))
+
+    def test_r1_m1_mixed_subthreshold_and_missing_fields_block_neg_vis(self):
+        """R1-M1: mixed [0.90 person + 0.42 refrigerator], missing bbox/conf, or missing flags must NOT trigger neg-vis."""
+        g, grid, res = _make_symmetric_twin_grid()
+        lm_map = {'refrigerator': [{'x': 5.6, 'y': 2.2, 'confidence': 0.9, 'obs_count': 30, 'verified': True}]}
+        landmarks = gps.extract_semantic_landmarks(lm_map)
+        scan = _raycast_scan(g, res, 3.9, 2.2, 0.0)
+        strong = {'label': 'refrigerator', 'confidence': 0.90, 'bbox': [260, 120, 380, 360]}
+        weak = dict(strong, confidence=0.42)
+        person = {'label': 'person', 'confidence': 0.90, 'bbox': [1, 200, 70, 340]}
+
+        def _run_case(dets, drop_flags=False):
+            n = ct.tcp.TcpControlServer()
+            n._ros_seconds = lambda: 500.0
+            n._paired_target_ranges = lambda cap, b: (1.70, 0.0, 1.70, 0.0, 0.0)
+            pkt = {
+                'publisher_session': 'r1m1', 'model_generation': 1, 'frame_id': 1,
+                'capture_stamp': 499.5, 'capture_age_sec': 0.01,
+                'frame_width': 640, 'frame_height': 480,
+                'coco_loaded': True, 'coco_inference_ok': True, 'detections': dets,
+            }
+            if drop_flags:
+                del pkt['coco_loaded'], pkt['coco_inference_ok']
+            n._yolo_detections_cb(NS(data=json.dumps(pkt)))
+            obs, vf, meta = n._collect_live_semantic_bundle(min_capture=499.2, scan_stamp=499.5)
+            diag = {}
+            prop, st, _ = gps.propose_global(
+                grid, scan, (0.0, 0.0, 0.0), semantic_landmarks=landmarks,
+                live_observations=obs, mode='semantic', diagnostics=diag,
+                visual_frame_valid=vf, suppressed_neg_labels=meta.get('suppressed_neg_labels'))
+            return vf, diag.get('neg_vis_allowed'), st, prop
+
+        # Blocked cases
+        for dets, drop in (
+            ([weak, person], False),
+            ([{'label': 'refrigerator', 'confidence': 0.91}], False),
+            ([{'label': 'refrigerator', 'bbox': strong['bbox']}], False),
+            ([], True),
+        ):
+            vf, neg, st, prop = _run_case(dets, drop_flags=drop)
+            self.assertFalse(vf)
+            self.assertFalse(neg)
+            self.assertEqual(st, 'ambiguous')
+            self.assertIsNone(prop)
+        # Positive & valid-empty controls preserved
+        vf_s, _, st_s, prop_s = _run_case([strong])
+        self.assertTrue(vf_s)
+        self.assertEqual(st_s, 'accepted_semantic')
+        self.assertLess(math.hypot(prop_s['x'] - 3.9, prop_s['y'] - 2.2), 0.25)
+        vf_e, neg_e, _, _ = _run_case([])
+        self.assertTrue(vf_e)
+        self.assertTrue(neg_e)
+
+    def test_r1_m2_pre_match_stale_scan_blocked_and_recovery_re_paired(self):
+        """R1-M2: scan aging past 0.60s during visual wait must abort match; fresh dual-stream must recover."""
+        g, grid, res = _make_symmetric_twin_grid()
+        lm_map = {'refrigerator': [{'x': 5.6, 'y': 2.2, 'confidence': 0.9, 'obs_count': 30, 'verified': True}]}
+
+        def _run_stream(incoming):
+            n = ct.tcp.TcpControlServer()
+            t = [100.0]
+            calls = []
+            n.global_seed_mode = 'semantic'
+            n.reloc_max_peeks = 0
+            n._cancelled = lambda: False
+            n._ros_seconds = lambda: t[0]
+            n._read_semantic_map = lambda: lm_map
+            n._latest_grid = grid
+            n._laser_pose_in_base = lambda msg: (0.0, 0.0, 0.0)
+
+            def _pub_scan(st):
+                sc = _raycast_scan(g, res, 3.9, 2.2, 0.0)
+                sc.header = NS(stamp=NS(to_sec=lambda: st), seq=int(st * 10))
+                n._scan_cb(sc)
+
+            def _wait(dt):
+                t[0] += dt
+                if incoming != 'none' and t[0] >= 100.50 and not n._yolo_history:
+                    pkt = {
+                        'publisher_session': 'r1m2', 'model_generation': 1, 'frame_id': 1,
+                        'capture_stamp': 100.49, 'capture_age_sec': 0.01,
+                        'frame_width': 640, 'frame_height': 480,
+                        'coco_loaded': True, 'coco_inference_ok': True, 'detections': [],
+                    }
+                    n._yolo_detections_cb(NS(data=json.dumps(pkt)))
+                    if incoming == 'both':
+                        _pub_scan(100.49)
+
+            def _obs(cg, sc, ls, **kw):
+                calls.append((round(t[0], 3), n._scan_stamp_sec(sc), round(n._scan_age(), 3), kw['visual_frame_valid']))
+                return None, 'ambiguous', 'stub'
+
+            n._wait_cancel = _wait
+            with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]), \
+                    mock.patch('global_pose_seed.propose_global', side_effect=_obs):
+                _pub_scan(99.90)
+                n._try_global_pose_seed()
+            return calls
+
+        self.assertEqual(_run_stream('none'), [])
+        self.assertEqual(_run_stream('camera'), [])
+        both = _run_stream('both')
+        self.assertEqual(len(both), 1)
+        self.assertLessEqual(both[0][2], 0.60)
+        self.assertTrue(both[0][3])
+
+    def test_r1_m5_newer_degraded_null_and_int_zero_cut_old_votes_and_recover(self):
+        """R1-M5: newer detections=null / no_flags / int_zero must supersede old valid frame and allow clean recovery."""
+        def _mk(idx, ts, dets):
+            return {
+                'publisher_session': 'r1m5', 'model_generation': 1, 'frame_id': idx,
+                'capture_stamp': ts, 'capture_age_sec': 0.01,
+                'frame_width': 640, 'frame_height': 480,
+                'coco_loaded': True, 'coco_inference_ok': True, 'detections': dets,
+            }
+
+        box = [{'label': 'couch', 'confidence': 0.91, 'bbox': [94, 100, 546, 405]}]
+        for fault_kind in ('degraded_null', 'no_flags', 'int_zero'):
+            n = ct.tcp.TcpControlServer()
+            t = [100.0, 0]
+            n._ros_seconds = lambda: t[0]
+            n._cancelled = lambda: t[0] >= 101.50
+            n._health_ok = lambda: True
+            n._heading_change = lambda cap: 0.0
+            n._paired_target_ranges = lambda *a: (1.60, t[1], 1.60, 0.01, 0.02)
+
+            def _feed(dt):
+                t[0] += 0.21
+                t[1] += 1
+                p = _mk(2 * t[1], t[0] - 0.02, box)
+                if fault_kind == 'no_flags':
+                    del p['coco_loaded'], p['coco_inference_ok']
+                elif fault_kind == 'int_zero':
+                    p['coco_inference_ok'] = 0
+                n._yolo_detections_cb(NS(data=json.dumps(p)))
+                if fault_kind == 'degraded_null':
+                    p2 = _mk(2 * t[1] + 1, t[0] - 0.01, None)
+                    p2.update(degraded=True, coco_inference_ok=False)
+                    n._yolo_detections_cb(NS(data=json.dumps(p2)))
+
+            n._wait_cancel = _feed
+            with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                _feed(0)
+                ok, _ = n._visual_servo_dock('couch', ['couch'])
+                st_ok, _ = n._seen_streak_ok(['couch'])
+                ho, _, _ = n._handoff_track(['couch'])
+            self.assertFalse(ok, fault_kind)
+            self.assertFalse(st_ok, fault_kind)
+            self.assertEqual(ho, 0, fault_kind)
+            self.assertEqual(max([m.linear.x for m in n.cmd_vel_pub.msgs] + [0.0]), 0.0, fault_kind)
+
+            # Verify clean recovery once healthy packets resume
+            for k in range(3):
+                t[0] += 0.20
+                t[1] += 1
+                with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                    n._yolo_detections_cb(NS(data=json.dumps(_mk(100 + k, t[0] - 0.01, box))))
+            with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                self.assertTrue(n._seen_streak_ok(['couch'])[0], 'recovery failed after %s' % fault_kind)
 
 
 if __name__ == '__main__':

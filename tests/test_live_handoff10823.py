@@ -20,7 +20,8 @@ class LiveHandoff(unittest.TestCase):
         d={'label':'refrigerator','confidence':.9,'bbox':[200,80,440,440]}
         self.n._yolo_detections_cb(NS(data=json.dumps({'publisher_session':'camera',
             'model_generation':gen,'frame_id':seq,'capture_stamp':self.now-1.1,
-            'capture_age_sec':1.1,'frame_width':640,'detections':[d] if seen else []})))
+            'capture_age_sec':1.1,'frame_width':640,'coco_loaded':True,'coco_inference_ok':True,
+            'detections':[d] if seen else []})))
 
     def pair(self):
         self.frame(1);self.now+=1.1;self.frame(2)
