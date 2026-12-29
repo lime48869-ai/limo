@@ -261,7 +261,9 @@ class PatrolRoutePlanner(object):
                 continue
 
         cell_weights = {}
+        opt_weights = {}
         total_weight = 0.0
+        total_opt_weight = 0.0
         for cid in coarse_reach:
             cr, cc = divmod(cid, cw)
             wx = ox + (cc * coarse_step + 0.5 * coarse_step) * res
@@ -273,6 +275,9 @@ class PatrolRoutePlanner(object):
                         w_val = obj['w']
             cell_weights[cid] = w_val
             total_weight += w_val
+            w_opt = 1.0 if self.strategy == 'uniform_risk_off' else w_val
+            opt_weights[cid] = w_opt
+            total_opt_weight += w_opt
 
         # Sample safe candidate vantage points at candidate_stride_m
         stride_cells = max(2, int(round(self.candidate_stride_m / res)))
@@ -408,15 +413,17 @@ class PatrolRoutePlanner(object):
                 marginal_gains.append(round(100.0 * gain_w / max(total_weight, 1e-6), 2))
                 _append_wp(c, new_cells, gain_w)
         else:
-            # Default: Cost-normalized monotone submodular risk-visibility set cover
+            # Default: Cost-normalized greedy risk-visibility set cover (or unweighted when uniform_risk_off)
             prev_xy = (float(pose['x']), float(pose['y']))
             alpha = float(getattr(self, 'travel_alpha', 0.12))
+            covered_opt_weight = 0.0
             while len(selected) < self.max_points:
-                if covered_weight >= self.target_coverage * total_weight:
+                if covered_opt_weight >= self.target_coverage * total_opt_weight:
                     break
                 best_cand = None
                 best_score = 0.0
                 best_gain_w = 0.0
+                best_gain_opt = 0.0
                 for c in candidates:
                     if any(math.hypot(c['x'] - s['x'], c['y'] - s['y']) < self.min_spacing_m
                            for s in selected):
@@ -424,24 +431,27 @@ class PatrolRoutePlanner(object):
                     new_cells = c['vis'] - covered
                     if not new_cells:
                         continue
+                    gain_opt = sum(opt_weights[cid] for cid in new_cells)
                     gain_w = sum(cell_weights[cid] for cid in new_cells)
                     d_step = math.hypot(c['x'] - prev_xy[0], c['y'] - prev_xy[1])
                     dist_norm = (1.0 + d_step) ** alpha if alpha > 0.0 else 1.0
                     # Slight bonus for viewpoints with full 360-degree spin clearance
-                    score = (gain_w / dist_norm) * (1.12 if c['spin_safe'] else 1.0)
+                    score = (gain_opt / dist_norm) * (1.12 if c['spin_safe'] else 1.0)
                     if score > best_score:
                         best_score = score
                         best_gain_w = gain_w
+                        best_gain_opt = gain_opt
                         best_cand = c
-                if best_cand is None or best_gain_w <= 1e-6:
+                if best_cand is None or best_gain_opt <= 1e-6:
                     break
                 # Stop adding marginal points once >= 82% covered and gain < 2.5%
-                if (covered_weight >= 0.82 * total_weight
-                        and best_gain_w < 0.025 * total_weight):
+                if (covered_opt_weight >= 0.82 * total_opt_weight
+                        and best_gain_opt < 0.025 * total_opt_weight):
                     break
                 new_cells = best_cand['vis'] - covered
                 covered |= new_cells
                 covered_weight += best_gain_w
+                covered_opt_weight += best_gain_opt
                 prev_xy = (best_cand['x'], best_cand['y'])
                 marginal_gains.append(round(100.0 * best_gain_w / max(total_weight, 1e-6), 2))
                 _append_wp(best_cand, new_cells, best_gain_w)
@@ -478,3 +488,81 @@ class PatrolRoutePlanner(object):
             'marginal_gains_pct': marginal_gains,
         }
         return ordered, meta, 'ok'
+
+    def evaluate_route_coverage(self, grid, pose, waypoints, semantic_objects=()):
+        """Compute executed unweighted and risk-weighted visibility coverage over the
+        actually reached waypoints (R3-M2: separate executed coverage from planned)."""
+        if not waypoints:
+            return {'executed_coverage_pct': 0.0, 'executed_risk_coverage_pct': 0.0}
+        w, h, res, ox, oy, data = grid
+        grid2d = np.asarray(data).reshape(h, w)
+        free = (grid2d >= 0) & (grid2d <= 25)
+        occ_or_unk = ~free
+        eff_radius = self.radius + res / math.sqrt(2.0)
+        safe = planned_opening_mask(grid2d, res) & self._erode_circle(free, eff_radius, res)
+        sx = int(math.floor((pose['x'] - ox) / res))
+        sy = int(math.floor((pose['y'] - oy) / res))
+        if not (0 <= sx < w and 0 <= sy < h) or not safe[sy, sx]:
+            ry, rx = np.nonzero(safe)
+            if len(rx) == 0:
+                return {'executed_coverage_pct': 0.0, 'executed_risk_coverage_pct': 0.0}
+            reachable = safe
+        else:
+            dist_grid = np.full((h, w), -1, dtype=np.int32)
+            dist_grid[sy, sx] = 0
+            q = deque([(sx, sy)])
+            while q:
+                cx, cy = q.popleft()
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < w and 0 <= ny < h and safe[ny, nx] and dist_grid[ny, nx] < 0:
+                        dist_grid[ny, nx] = dist_grid[cy, cx] + 1
+                        q.append((nx, ny))
+            reachable = dist_grid >= 0
+        coarse_step = max(2, int(round(0.40 / res)))
+        ch = (h + coarse_step - 1) // coarse_step
+        cw = (w + coarse_step - 1) // coarse_step
+        ry, rx = np.nonzero(reachable)
+        coarse_reach = set((int(y) // coarse_step) * cw + (int(x) // coarse_step)
+                           for y, x in zip(ry, rx))
+        if not coarse_reach:
+            return {'executed_coverage_pct': 0.0, 'executed_risk_coverage_pct': 0.0}
+        clean_sem = []
+        for obj in (semantic_objects or ()):
+            if not isinstance(obj, dict):
+                continue
+            try:
+                ox_o, oy_o = float(obj['x']), float(obj['y'])
+                cls = str(obj.get('class', obj.get('label', ''))).lower().strip()
+                if math.isfinite(ox_o) and math.isfinite(oy_o) and cls:
+                    clean_sem.append({'x': ox_o, 'y': oy_o,
+                                      'w': float(SEMANTIC_RISK_WEIGHTS.get(cls, 1.3))})
+            except (KeyError, TypeError, ValueError):
+                continue
+        cell_weights = {}
+        total_weight = 0.0
+        for cid in coarse_reach:
+            cr, cc = divmod(cid, cw)
+            wx = ox + (cc * coarse_step + 0.5 * coarse_step) * res
+            wy = oy + (cr * coarse_step + 0.5 * coarse_step) * res
+            w_val = 1.0
+            for obj in clean_sem:
+                if math.hypot(wx - obj['x'], wy - obj['y']) <= 2.2 and obj['w'] > w_val:
+                    w_val = obj['w']
+            cell_weights[cid] = w_val
+            total_weight += w_val
+        vis_cells = max(4, int(round(self.vis_range_m / res)))
+        angles = [2.0 * math.pi * k / self.num_rays for k in range(self.num_rays)]
+        cos_a = [math.cos(a) for a in angles]
+        sin_a = [math.sin(a) for a in angles]
+        covered = set()
+        for wp in waypoints:
+            gx = int(math.floor((float(wp['x']) - ox) / res))
+            gy = int(math.floor((float(wp['y']) - oy) / res))
+            if 0 <= gx < w and 0 <= gy < h:
+                covered |= (self._raycast_visible_coarse(
+                    occ_or_unk, gx, gy, vis_cells, cos_a, sin_a, coarse_step, ch, cw) & coarse_reach)
+        cov_w = sum(cell_weights[cid] for cid in covered)
+        return {
+            'executed_coverage_pct': round(100.0 * len(covered) / float(len(coarse_reach)), 1),
+            'executed_risk_coverage_pct': round(100.0 * cov_w / max(total_weight, 1e-6), 1),
+        }

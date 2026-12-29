@@ -255,54 +255,275 @@ def score_semantic_hypothesis(pose, live_observations, landmarks, cells, w, h, r
     return float(pos_score - neg_pen), matched
 
 
-def select_disambiguating_yaw(hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
-                              fov_half_deg=30.0):
-    """Active Semantic Disambiguation (v10.9.0): choose the minimum-rotation turn
-    delta (radians) that maximizes expected IDF-weighted semantic visibility
-    divergence across competing ambiguous geometric hypotheses."""
-    if len(hypotheses) < 2 or not semantic_landmarks:
-        return math.radians(120.0)
-    top_h = hypotheses[:4]
-    fov_rad = math.radians(fov_half_deg)
-    deltas_deg = (60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)
-    best_delta = math.radians(120.0)
-    best_util = 0.0
+def score_semantic_hsmcl(pose, live_observations, landmarks, cells, w, h, res, ox, oy,
+                         fov_half_deg=28.0, use_neg_vis=True):
+    """External Baseline B: Semantic visibility likelihood inspired by Zimmerman et al.
+    (IEEE RA-L 2023, HSMCL Section III-D), adapted to identical 2D map, sparse semantic
+    landmarks, and live monocular bearing/range observations.
 
-    def expected_profile(pose, delta):
-        rx, ry, yaw0 = pose
-        yaw = _wrap_angle(yaw0 + delta)
-        prof = {}
-        for lm in semantic_landmarks:
-            w_lm = float(lm.get('weight', 0.0))
-            if w_lm < 0.35:
+    Computes un-IDF-weighted visibility-gated semantic matching + fixed-rate miss
+    penalty for unoccluded landmarks inside the camera FOV (returns score in [-0.45, +0.75]).
+    """
+    if not landmarks:
+        return 0.0, 0
+    rx, ry, yaw = pose
+    fov_rad = math.radians(max(12.0, min(35.0, float(fov_half_deg))))
+    sigma_b = math.radians(20.0)
+    sigma_r = 0.80
+    seen_cats = set()
+    pos_terms = []
+    matched = 0
+    for obs in (live_observations or ()):
+        cat = canonical_label(obs.get('label'))
+        if not cat:
+            continue
+        try:
+            bearing = float(obs['bearing'])
+            conf = float(obs.get('confidence', 0.6))
+            obs_range = obs.get('range')
+            obs_range = float(obs_range) if obs_range is not None else None
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not math.isfinite(bearing) or not math.isfinite(conf) or conf < 0.45:
+            continue
+        seen_cats.add(cat)
+        if obs_range is not None and (not math.isfinite(obs_range) or obs_range <= 0.1):
+            obs_range = None
+        best = 0.0
+        for lm in landmarks:
+            if lm['label'] != cat:
                 continue
             dx, dy = lm['x'] - rx, lm['y'] - ry
             exp_r = math.hypot(dx, dy)
-            if not (0.75 <= exp_r <= 4.5):
+            if exp_r < 0.25 or exp_r > 7.5:
+                continue
+            exp_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+            db = abs(_wrap_angle(bearing - exp_b))
+            if db > fov_rad * 1.4:
+                continue
+            if not ray_visible(cells, w, h, res, ox, oy, rx, ry, lm['x'], lm['y'],
+                               margin=max(0.35, lm['radius'] + 0.15)):
+                continue
+            p_b = math.exp(-0.5 * (db / sigma_b) ** 2)
+            p_r = (math.exp(-0.5 * (max(0.0, abs(obs_range - exp_r) - lm['radius']) / sigma_r) ** 2)
+                   if obs_range is not None else 1.0)
+            s_val = p_b * p_r
+            if s_val > best:
+                best = s_val
+        if best >= 0.35:
+            matched += 1
+        pos_terms.append(best - 0.25)
+    pos_score = (sum(pos_terms) / float(len(pos_terms))) if pos_terms else 0.0
+    neg_pen = 0.0
+    if use_neg_vis:
+        for lm in landmarks:
+            if lm['label'] in seen_cats:
+                continue
+            dx, dy = lm['x'] - rx, lm['y'] - ry
+            exp_r = math.hypot(dx, dy)
+            if not (0.90 <= exp_r <= 4.0):
                 continue
             if abs(_wrap_angle(math.atan2(dy, dx) - yaw)) > fov_rad:
                 continue
             if ray_visible(cells, w, h, res, ox, oy, rx, ry, lm['x'], lm['y'],
                            margin=max(0.35, lm['radius'] + 0.15)):
-                lbl = lm['label']
-                prof[lbl] = max(prof.get(lbl, 0.0), w_lm)
-        return prof
+                neg_pen += 0.12
+        neg_pen = min(0.35, neg_pen)
+    return float(pos_score - neg_pen), matched
 
-    for deg in deltas_deg:
+
+DISCRETE_PEEK_DELTAS_DEG = (60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)
+
+
+def _expected_visibility_profile(pose, delta, semantic_landmarks, cells, w, h, res, ox, oy,
+                                 fov_half_deg=30.0, use_bearing_bins=True):
+    """Predict visible high-weight landmark features at yaw + delta.
+
+    When use_bearing_bins=True, bins relative bearing into coarse FOV sectors (L/C/R)
+    so two rooms containing the same category at distinct bearings remain separable.
+    """
+    rx, ry, yaw0 = pose
+    yaw = _wrap_angle(yaw0 + delta)
+    fov_rad = math.radians(fov_half_deg)
+    sector_cut = math.radians(10.0)
+    prof = {}
+    for lm in semantic_landmarks:
+        w_lm = float(lm.get('weight', 0.0))
+        if w_lm < 0.35:
+            continue
+        dx, dy = lm['x'] - rx, lm['y'] - ry
+        exp_r = math.hypot(dx, dy)
+        if not (0.75 <= exp_r <= 4.5):
+            continue
+        rel_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+        if abs(rel_b) > fov_rad:
+            continue
+        if ray_visible(cells, w, h, res, ox, oy, rx, ry, lm['x'], lm['y'],
+                       margin=max(0.35, lm['radius'] + 0.15)):
+            lbl = lm['label']
+            if use_bearing_bins:
+                sec = 'L' if rel_b > sector_cut else ('R' if rel_b < -sector_cut else 'C')
+                key = '%s:%s' % (lbl, sec)
+            else:
+                key = lbl
+            prof[key] = max(prof.get(key, 0.0), w_lm)
+    return prof
+
+
+def select_disambiguating_yaw(hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+                              fov_half_deg=30.0, use_bearing_bins=True, turn_penalty=0.03,
+                              diagnostics=None):
+    """Discrete 9-heading active semantic angle selection (v10.10.0).
+
+    Enumerates 9 candidate relative rotations (+-60, +-90, +-120, +-150, 180 deg) on
+    the top-4 competing geometric hypotheses, maximizing weighted L1 semantic
+    visibility divergence minus a linear turn penalty (turn_penalty * |delta_rad|).
+    Falls back to +120 deg if no heading yields divergence > 0.15.
+    """
+    if len(hypotheses) < 2 or not semantic_landmarks:
+        return math.radians(120.0)
+    top_h = hypotheses[:4]
+    best_delta = math.radians(120.0)
+    best_util = 0.0
+    angle_scores = {}
+
+    for deg in DISCRETE_PEEK_DELTAS_DEG:
         delta = math.radians(deg)
-        profs = [expected_profile(item[2], delta) for item in top_h]
-        # Pairwise symmetric L1 visibility divergence weighted by mode plausibility
+        profs = [_expected_visibility_profile(
+            item[2], delta, semantic_landmarks, cells, w, h, res, ox, oy,
+            fov_half_deg=fov_half_deg, use_bearing_bins=use_bearing_bins) for item in top_h]
         div = 0.0
         for i in range(len(profs)):
             for j in range(i + 1, len(profs)):
                 keys = set(profs[i].keys()) | set(profs[j].keys())
                 pair_d = sum(abs(profs[i].get(k, 0.0) - profs[j].get(k, 0.0)) for k in keys)
                 div += pair_d / float(1 + i + j)
-        util = div - 0.03 * abs(delta)
+        util = div - float(turn_penalty) * abs(delta)
+        angle_scores[int(deg)] = round(util, 4)
         if div > 0.15 and util > best_util:
             best_util = util
             best_delta = delta
+    if diagnostics is not None:
+        diagnostics['peek_selector'] = 'discrete_l1'
+        diagnostics['peek_angle_scores'] = angle_scores
+        diagnostics['peek_best_util'] = round(best_util, 4)
     return best_delta
+
+
+def select_disambiguating_yaw_fox_entropy(hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+                                          fov_half_deg=30.0, p_det=0.80, p_fp=0.05,
+                                          turn_penalty=0.03, use_bearing_bins=True,
+                                          diagnostics=None):
+    """External Baseline A: Finite-candidate Active Markov Localization inspired by
+    Fox et al. (1998), selecting among the exact same 9 discrete candidate headings
+    to maximize expected Shannon entropy reduction E[H(b) - H(b' | delta)] - c*|delta|."""
+    if len(hypotheses) < 2 or not semantic_landmarks:
+        return math.radians(120.0)
+    top_h = hypotheses[:4]
+    # Softmax prior belief over top geometric candidates
+    geos = [float(item[0]) for item in top_h]
+    g_max = max(geos)
+    ws = [math.exp(12.0 * (g - g_max)) for g in geos]
+    w_sum = sum(ws) or 1.0
+    prior = [v / w_sum for v in ws]
+
+    def _entropy(probs):
+        return -sum(p * math.log(p) for p in probs if p > 1e-12)
+
+    h_prior = _entropy(prior)
+    best_delta = math.radians(120.0)
+    best_util = 0.0
+    angle_scores = {}
+
+    for deg in DISCRETE_PEEK_DELTAS_DEG:
+        delta = math.radians(deg)
+        profs = [_expected_visibility_profile(
+            item[2], delta, semantic_landmarks, cells, w, h, res, ox, oy,
+            fov_half_deg=fov_half_deg, use_bearing_bins=use_bearing_bins) for item in top_h]
+        # Rank features by max weight across hypotheses, cap at 4 -> <=16 exact outcomes
+        feat_w = {}
+        for pr in profs:
+            for k, v in pr.items():
+                if v > feat_w.get(k, 0.0):
+                    feat_w[k] = v
+        feats = [k for k, _ in sorted(feat_w.items(), key=lambda kv: (-kv[1], kv[0]))[:4]]
+        if not feats:
+            angle_scores[int(deg)] = round(-float(turn_penalty) * abs(delta), 4)
+            continue
+        exp_h_post = 0.0
+        n_f = len(feats)
+        for mask in range(1 << n_f):
+            joint = []
+            for i, pr in enumerate(profs):
+                lik = 1.0
+                for bit, fk in enumerate(feats):
+                    seen_flag = bool((mask >> bit) & 1)
+                    vis_flag = (fk in pr)
+                    p_one = p_det if vis_flag else p_fp
+                    lik *= p_one if seen_flag else (1.0 - p_one)
+                joint.append(prior[i] * lik)
+            pz = sum(joint)
+            if pz > 1e-12:
+                post = [v / pz for v in joint]
+                exp_h_post += pz * _entropy(post)
+        ig = max(0.0, h_prior - exp_h_post)
+        util = ig - float(turn_penalty) * abs(delta)
+        angle_scores[int(deg)] = round(util, 4)
+        if ig > 0.05 and util > best_util:
+            best_util = util
+            best_delta = delta
+    if diagnostics is not None:
+        diagnostics['peek_selector'] = 'fox_entropy'
+        diagnostics['peek_angle_scores'] = angle_scores
+        diagnostics['peek_best_util'] = round(best_util, 4)
+    return best_delta
+
+
+def choose_peek_angle(hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+                      policy='recommended', seed=0, fov_half_deg=30.0,
+                      use_bearing_bins=True, diagnostics=None):
+    """Equal-budget discrete peek angle selector supporting controlled ablations:
+      - 'recommended': Ours (signed 9-heading visibility divergence)
+      - 'fox_entropy': Fox et al. (1998) finite-candidate expected entropy reduction
+      - 'random_sign': Equal-magnitude |delta| of 'recommended', randomized +- sign
+      - 'fixed_120'  : Fixed +120 deg control
+      - 'uniform_9'  : Uniform random draw over the 9 candidate headings
+      - 'none'       : 0.0 rad (no extra observation)
+    """
+    pol = str(policy or 'recommended').strip().lower()
+    if pol == 'none':
+        return 0.0
+    if pol == 'fixed_120':
+        if diagnostics is not None:
+            diagnostics['peek_selector'] = 'fixed_120'
+        return math.radians(120.0)
+    if pol == 'uniform_9':
+        rng = np.random.RandomState(int(seed) & 0x7fffffff)
+        deg = float(DISCRETE_PEEK_DELTAS_DEG[int(rng.randint(0, len(DISCRETE_PEEK_DELTAS_DEG)))])
+        if diagnostics is not None:
+            diagnostics['peek_selector'] = 'uniform_9'
+        return math.radians(deg)
+    if pol == 'fox_entropy':
+        return select_disambiguating_yaw_fox_entropy(
+            hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+            fov_half_deg=fov_half_deg, use_bearing_bins=use_bearing_bins,
+            diagnostics=diagnostics)
+    rec = select_disambiguating_yaw(
+        hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+        fov_half_deg=fov_half_deg, use_bearing_bins=use_bearing_bins,
+        diagnostics=diagnostics)
+    if pol == 'random_sign':
+        rng = np.random.RandomState(int(seed) & 0x7fffffff)
+        sign = 1.0 if int(rng.randint(0, 2)) == 0 else -1.0
+        if abs(abs(rec) - math.pi) < 1e-3:
+            out = math.pi
+        else:
+            out = sign * abs(rec)
+        if diagnostics is not None:
+            diagnostics['peek_selector'] = 'random_sign'
+            diagnostics['peek_unsigned_rec_rad'] = round(abs(rec), 4)
+        return out
+    return rec
 
 
 def _distinct(a, b, dist_tol=0.50, yaw_tol=0.40):
@@ -311,7 +532,9 @@ def _distinct(a, b, dist_tol=0.50, yaw_tol=0.40):
 
 
 def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(),
-                   mode='semantic', cancelled=lambda: False, diagnostics=None):
+                   mode='semantic', cancelled=lambda: False, diagnostics=None,
+                   visual_frame_valid=None, use_neg_vis=None, peek_policy='recommended',
+                   peek_seed=0, use_bearing_bins=True):
     """Global multi-resolution correlative scan matching + optional semantic disambiguation.
 
     Returns (proposal_dict_or_None, status, detail).
@@ -489,6 +712,11 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'top_frac': round(best_frac, 4),
         'geo_gap': round(geo_gap, 4),
         'elapsed_ms': round(elapsed_ms, 1),
+        'top_hypotheses': [
+            {'geo': round(float(hs), 4), 'frac': round(float(hf), 4),
+             'x': round(float(hp[0]), 3), 'y': round(float(hp[1]), 3), 'yaw': round(float(hp[2]), 4)}
+            for hs, hf, hp in hypotheses[:6]
+        ],
     })
 
     if best_frac < 0.60 or best_geo < 0.46:
@@ -496,21 +724,36 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
                   % (best_frac * 100.0, best_geo, geo_gap, elapsed_ms))
         return None, 'weak', detail
 
-    # Unambiguous pure geometry succeeds immediately without needing semantic tie-breaking:
-    # - Pure geo mode ('geo'): accepts at standard gap >= 0.045
-    # - Semantic mode ('semantic'): when a rival mode is within 0.14 and semantic
-    #   landmarks exist, evaluate positive + negative semantic visibility posterior so
-    #   both observed and conspicuously absent unique fixtures break mirror symmetry.
-    use_sem = mode in ('semantic', 'semantic_naive')
+    # Strict visual frame validity separation (v10.10.0, P0-B / R1-M3):
+    # - visual_frame_valid=True : fresh, post-turn, synchronized camera frame (empty list IS valid absence evidence)
+    # - visual_frame_valid=False: missing/stale/pre-turn/degraded frame (NEVER allows negative visibility penalty)
+    # - visual_frame_valid=None : legacy caller fallback -> only treat non-empty live_observations as valid visual input
+    if visual_frame_valid is True:
+        frame_valid = True
+    elif visual_frame_valid is False:
+        frame_valid = False
+    else:
+        frame_valid = bool(live_observations)
+
+    use_sem = mode in ('semantic', 'semantic_naive', 'semantic_pos_only', 'hsmcl')
     naive_sem = (mode == 'semantic_naive')
-    use_neg_vis = (mode == 'semantic')
+    hsmcl_mode = (mode == 'hsmcl')
+    if use_neg_vis is None:
+        neg_vis_cfg = mode in ('semantic', 'hsmcl')
+    else:
+        neg_vis_cfg = bool(use_neg_vis)
+    neg_vis_allowed = bool(neg_vis_cfg and frame_valid)
+
+    diag['visual_frame_valid'] = bool(frame_valid)
+    diag['neg_vis_allowed'] = bool(neg_vis_allowed)
+
     geo_short_circuit = (
         best_frac >= 0.72 and best_geo >= 0.58 and (
             (not use_sem and geo_gap >= 0.045)
             or (use_sem and (
                 geo_gap >= 0.14
                 or (not semantic_landmarks and geo_gap >= 0.045)
-                or (naive_sem and not live_observations and geo_gap >= 0.08)
+                or (not neg_vis_allowed and not live_observations and geo_gap >= 0.08)
             ))
         )
     )
@@ -519,24 +762,34 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
                   % (best_frac * 100.0, best_geo, geo_gap, elapsed_ms))
         return dict(zip(('x', 'y', 'yaw'), best_pose)), 'accepted_geo', detail
 
-    if not use_sem or not semantic_landmarks or (naive_sem and not live_observations):
+    # When no valid visual frame is available (or no landmarks / positive-only with no detections),
+    # preserve geometric ambiguity rather than fabricating negative evidence!
+    if (not use_sem or not semantic_landmarks or not frame_valid
+            or (not neg_vis_allowed and not live_observations)):
         if use_sem and semantic_landmarks:
-            diag['recommended_peek_rad'] = round(float(select_disambiguating_yaw(
-                hypotheses, semantic_landmarks, cells, w, h, res, ox, oy)), 4)
-        detail = ('global geo ambiguous: match=%.0f%% geo=%.3f gap=%.3f modes=%d obs=%d (%.0fms)'
+            diag['recommended_peek_rad'] = round(float(choose_peek_angle(
+                hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+                policy=peek_policy, seed=peek_seed, use_bearing_bins=use_bearing_bins,
+                diagnostics=diag)), 4)
+        detail = ('global geo ambiguous: match=%.0f%% geo=%.3f gap=%.3f modes=%d obs=%d vf=%s (%.0fms)'
                   % (best_frac * 100.0, best_geo, geo_gap, len(hypotheses),
-                     len(live_observations), elapsed_ms))
+                     len(live_observations or ()), int(frame_valid), elapsed_ms))
         return None, 'ambiguous', detail
 
-    # Stage 3: Joint Geometric-Semantic Landmark Visibility & Bearing Posterior
+    # Stage 3: Joint Geometric-Semantic Landmark Visibility & Bearing Scoring
     lambda_sem = 0.25
     scored = []
     for geo_s, frac, pose in hypotheses:
         if geo_s < best_geo - 0.15:
             continue
-        sem_s, sem_m = score_semantic_hypothesis(
-            pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
-            include_movable=naive_sem, use_neg_vis=use_neg_vis)
+        if hsmcl_mode:
+            sem_s, sem_m = score_semantic_hsmcl(
+                pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
+                use_neg_vis=neg_vis_allowed)
+        else:
+            sem_s, sem_m = score_semantic_hypothesis(
+                pose, live_observations, semantic_landmarks, cells, w, h, res, ox, oy,
+                include_movable=naive_sem, use_neg_vis=neg_vis_allowed)
         total = geo_s + lambda_sem * sem_s
         scored.append((total, geo_s, sem_s, sem_m, frac, pose))
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -550,15 +803,17 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'sem_contrast': round(sem_contrast, 4),
         'fused_gap': round(fused_gap, 4),
     })
-    detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f (%.0fms)'
-              % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, elapsed_ms))
-    # Accept via positive semantic match OR strong negative-visibility contrast
-    if ((top[3] >= 1 or (use_neg_vis and sem_contrast >= 0.12))
+    detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f vf=%d (%.0fms)'
+              % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, int(frame_valid), elapsed_ms))
+    # Accept via positive semantic match OR verified-frame negative-visibility contrast
+    if ((top[3] >= 1 or (neg_vis_allowed and sem_contrast >= 0.12))
             and top[4] >= 0.64 and top[1] >= 0.48 and fused_gap >= 0.04):
         return dict(zip(('x', 'y', 'yaw'), top[5])), 'accepted_semantic', detail
     # If semantics did not match any landmark (e.g. non-mapped object) but pure geo was clearly distinct
     if top[3] == 0 and best_frac >= 0.72 and best_geo >= 0.58 and geo_gap >= 0.08:
         return dict(zip(('x', 'y', 'yaw'), best_pose)), 'accepted_geo', detail + ' (geo fallback)'
-    diag['recommended_peek_rad'] = round(float(select_disambiguating_yaw(
-        hypotheses, semantic_landmarks, cells, w, h, res, ox, oy)), 4)
+    diag['recommended_peek_rad'] = round(float(choose_peek_angle(
+        hypotheses, semantic_landmarks, cells, w, h, res, ox, oy,
+        policy=peek_policy, seed=peek_seed, use_bearing_bins=use_bearing_bins,
+        diagnostics=diag)), 4)
     return None, 'ambiguous', detail + ' (still ambiguous)'

@@ -187,6 +187,7 @@ class ForwardLockError(RuntimeError):
 
 
 BRIDGE_VERSION = "v10.8.27"
+ALGO_RELEASE = "v10.10.0"
 # Projection schema is independent of the software release; existing verified
 # v10.7 maps remain compatible. Do not invalidate coordinates on a version bump.
 SEMANTIC_PROJECTION_VERSION = "v10.7.0"
@@ -399,6 +400,11 @@ class TcpControlServer(object):
         self.local_seed_enabled = bool(rospy.get_param('~local_seed_enabled', True))
         self.reloc_spin_rate = float(rospy.get_param('~reloc_spin_rate', 0.35))
         self.reloc_spin_angle = float(rospy.get_param('~reloc_spin_angle', 2.0 * math.pi))
+        self.reloc_max_peeks = max(0, int(rospy.get_param('~reloc_max_peeks', 1)))
+        self.reloc_peek_policy = str(rospy.get_param('~reloc_peek_policy', 'recommended')).lower()
+        self.reloc_peek_seed = int(rospy.get_param('~reloc_peek_seed', 0))
+        self.reloc_use_neg_vis = bool(rospy.get_param('~reloc_use_neg_vis', True))
+        self.reloc_use_bearing_bins = bool(rospy.get_param('~reloc_use_bearing_bins', True))
         self.reloc_settle = float(rospy.get_param('~reloc_settle', 2.5))
         self.reloc_max_attempts = int(rospy.get_param('~reloc_max_attempts', 2))
         self.reloc_cov_xy = float(rospy.get_param('~reloc_cov_xy', 0.15))
@@ -1892,8 +1898,14 @@ class TcpControlServer(object):
         rospy.logwarn('[定位10816] 局部候选未通过新帧验证，转全局定位')
         return False
 
-    def _collect_live_semantic_observations(self, min_capture=None):
-        """Extract fresh live YOLO furniture observations as base-frame bearings (+ optional laser ranges)."""
+    def _collect_live_semantic_bundle(self, min_capture=None, scan_stamp=None):
+        """Extract fresh live YOLO furniture observations plus explicit visual frame validity.
+
+        Returns (observations, frame_valid, frame_meta).
+        v10.10.0 (P0-B / R1-M3): Strictly separates missing/stale/pre-turn/skewed frames
+        (frame_valid=False -> negative visibility absence penalty forbidden) from verified
+        fresh post-turn camera frames (frame_valid=True, even when 0 objects were detected).
+        """
         self._yolo_lock.acquire()
         try:
             frames = list(self._yolo_history)
@@ -1901,17 +1913,34 @@ class TcpControlServer(object):
         finally:
             self._yolo_lock.release()
         if not frames:
-            return []
+            return [], False, {'frame_valid': False, 'reason': 'no_stream', 'capture_stamp': None}
         hfov = math.radians(self.servo_hfov)
-        out = []
-        # Check the latest fresh frame (or most recent within 1.5s after min_capture)
-        for stamp, dets, fw in reversed(frames[-3:]):
-            if self._frame_age(stamp) > 1.5:
+        last_reason = None
+        for stamp, dets, fw in reversed(frames[-5:]):
+            age = self._frame_age(stamp)
+            if not math.isfinite(age) or age > 1.5:
+                if last_reason is None:
+                    last_reason = 'stale'
                 continue
             meta = meta_map.get(stamp, {})
             capture = meta.get('capture')
-            if min_capture is not None and (capture is None or capture < min_capture):
+            if min_capture is not None:
+                if capture is None or not math.isfinite(capture) or capture < min_capture:
+                    if last_reason is None:
+                        last_reason = 'pre_turn'
+                    continue
+            scan_dt = None
+            if scan_stamp is not None and capture is not None and math.isfinite(scan_stamp):
+                scan_dt = abs(float(capture) - float(scan_stamp))
+                if scan_dt > 0.85:
+                    if last_reason is None:
+                        last_reason = 'scan_time_skew'
+                    continue
+            if not fw or fw <= 0 or meta.get('frame_invalid') or meta.get('degraded'):
+                if last_reason is None:
+                    last_reason = 'degraded_or_invalid'
                 continue
+            out = []
             for det in dets or []:
                 if not isinstance(det, dict):
                     continue
@@ -1931,17 +1960,29 @@ class TcpControlServer(object):
                     d_cap, _, d_cur, _, _ = self._paired_target_ranges(capture, base_b)
                     rng = d_cap if d_cap is not None else d_cur
                 out.append({'label': lbl, 'bearing': base_b, 'confidence': conf, 'range': rng})
-            if out:
-                break
-        return out
+            return out, True, {
+                'frame_valid': True,
+                'reason': 'ok',
+                'capture_stamp': capture,
+                'frame_age_sec': round(age, 3),
+                'scan_dt_sec': round(scan_dt, 3) if scan_dt is not None else None,
+                'n_raw_dets': len(dets or ()),
+                'n_valid_obs': len(out),
+            }
+        return [], False, {'frame_valid': False, 'reason': last_reason, 'capture_stamp': None}
+
+    def _collect_live_semantic_observations(self, min_capture=None):
+        """Backward-compatible wrapper returning only the observation list."""
+        obs, _, _ = self._collect_live_semantic_bundle(min_capture=min_capture)
+        return obs
 
     def _try_global_pose_seed(self):
         """SemCSM-AMCL: Global multi-resolution correlative scan matching + monocular
         semantic landmark disambiguation, still certified by AMCL + 3-frame ScanAlignment."""
         mode = getattr(self, 'global_seed_mode', 'off')
-        if mode not in ('geo', 'semantic', 'semantic_naive'):
+        if mode not in ('geo', 'semantic', 'semantic_naive', 'semantic_pos_only', 'hsmcl'):
             return False
-        use_sem = mode in ('semantic', 'semantic_naive')
+        use_sem = mode in ('semantic', 'semantic_naive', 'semantic_pos_only', 'hsmcl')
         try:
             from global_pose_seed import propose_global, extract_semantic_landmarks
         except ImportError as exc:
@@ -1963,6 +2004,9 @@ class TcpControlServer(object):
                 if mode == 'semantic_naive':
                     landmarks = extract_semantic_landmarks(
                         semap, self.nav_origin, include_movable=True, use_idf=False)
+                elif mode == 'hsmcl':
+                    landmarks = extract_semantic_landmarks(
+                        semap, self.nav_origin, include_movable=False, use_idf=False)
                 else:
                     landmarks = extract_semantic_landmarks(semap, self.nav_origin)
         t_start = time.monotonic()
@@ -1971,8 +2015,14 @@ class TcpControlServer(object):
         detail = ''
         diag = {}
         peeks = 0
+        peek_traces = []
         min_capture = None
-        for step_idx in range(3):
+        peek_policy = str(getattr(self, 'reloc_peek_policy', 'recommended')).lower()
+        max_peeks = 0 if peek_policy == 'none' else max(0, int(getattr(self, 'reloc_max_peeks', 1)))
+        peek_seed = int(getattr(self, 'reloc_peek_seed', 0))
+        use_neg_cfg = bool(getattr(self, 'reloc_use_neg_vis', True)) and (mode in ('semantic', 'hsmcl'))
+        use_bins = bool(getattr(self, 'reloc_use_bearing_bins', True))
+        for step_idx in range(max_peeks + 1):
             if self._cancelled():
                 return False
             if self._scan_age() > 0.6:
@@ -1982,16 +2032,26 @@ class TcpControlServer(object):
             laser = self._laser_pose_in_base(scan)
             if scan is None or laser is None:
                 return False
-            live_obs = (self._collect_live_semantic_observations(min_capture=min_capture)
-                        if use_sem else [])
-            if step_idx == 0 and use_sem and landmarks and not live_obs:
-                for _ in range(5):
-                    if self._cancelled():
-                        return False
-                    self._wait_cancel(0.12)
-                    live_obs = self._collect_live_semantic_observations(min_capture=min_capture)
-                    if live_obs:
-                        break
+            scan_stamp = None
+            try:
+                if getattr(scan, 'header', None) is not None and getattr(scan.header, 'stamp', None) is not None:
+                    scan_stamp = float(scan.header.stamp.to_sec())
+            except Exception:
+                scan_stamp = None
+            if use_sem:
+                live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
+                    min_capture=min_capture, scan_stamp=scan_stamp)
+                if step_idx == 0 and landmarks and not frame_valid:
+                    for _ in range(5):
+                        if self._cancelled():
+                            return False
+                        self._wait_cancel(0.12)
+                        live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
+                            min_capture=min_capture, scan_stamp=scan_stamp)
+                        if frame_valid:
+                            break
+            else:
+                live_obs, frame_valid, frame_meta = [], False, {'frame_valid': False, 'reason': 'geo_only'}
             try:
                 proposal, status, detail = propose_global(
                     grid, scan, laser,
@@ -1999,34 +2059,67 @@ class TcpControlServer(object):
                     live_observations=live_obs,
                     mode=mode,
                     cancelled=self._cancelled,
-                    diagnostics=diag)
+                    diagnostics=diag,
+                    visual_frame_valid=frame_valid,
+                    use_neg_vis=use_neg_cfg,
+                    peek_policy=peek_policy,
+                    peek_seed=peek_seed + step_idx,
+                    use_bearing_bins=use_bins)
             except (ValueError, TypeError, AttributeError, IndexError, KeyError) as exc:
                 rospy.logwarn('[全局定位10828] 匹配异常: %s', str(exc))
                 return False
-            rospy.loginfo('[全局定位10828] step=%d mode=%s status=%s obs=%d lms=%d %s',
-                          step_idx, mode, status, len(live_obs), len(landmarks), detail)
+            diag['frame_meta'] = frame_meta
+            rospy.loginfo('[全局定位10828] step=%d mode=%s status=%s obs=%d vf=%s(%s) lms=%d %s',
+                          step_idx, mode, status, len(live_obs), frame_valid,
+                          frame_meta.get('reason', ''), len(landmarks), detail)
             if proposal is not None or status != 'ambiguous' or not use_sem or not landmarks:
                 break
-            if step_idx >= 2:
+            if step_idx >= max_peeks:
                 break
-            # Active semantic peek (v10.9.0): rotate toward optimal disambiguating angle
-            peeks += 1
+            # Active semantic peek (v10.10.0, P0-A): signed angle, magnitude-only speed!
             peek_rad = float(diag.get('recommended_peek_rad', math.radians(120.0)))
             if not math.isfinite(peek_rad) or abs(peek_rad) < math.radians(30.0):
                 peek_rad = math.radians(120.0)
+            peeks += 1
             self._push_json({'type': 'nav', 'state': 'starting',
-                             'message': '全局语义辅助定位主动消歧转向 %.0f° (%d/2)…' % (
-                                 math.degrees(peek_rad), peeks)})
-            peek_rate = self.reloc_spin_rate if peek_rad >= 0 else -self.reloc_spin_rate
-            if not self._spin_angle(abs(peek_rad), peek_rate):
+                             'message': '全局语义辅助定位主动消歧转向 %+.0f° (%d/%d)…' % (
+                                 math.degrees(peek_rad), peeks, max_peeks)})
+            turn_trace = {}
+            ok_turn = self._spin_angle(peek_rad, abs(self.reloc_spin_rate), trace=turn_trace)
+            turn_end_ros = turn_trace.get('turn_end_ros_sec')
+            if turn_end_ros is None:
+                turn_end_ros = self._ros_seconds()
+            min_capture = float(turn_end_ros)
+            if not ok_turn:
+                peek_traces.append({
+                    'peek_index': peeks, 'policy': peek_policy,
+                    'recommended_rad': round(peek_rad, 4),
+                    'recommended_deg': round(math.degrees(peek_rad), 2),
+                    'turn_ok': False, 'turn_trace': turn_trace,
+                    'post_turn_frame_valid': False, 'post_turn_frame_stamp': None,
+                })
+                rospy.logwarn('ACTIVE_PEEK_TRACE %s', json.dumps(peek_traces[-1], ensure_ascii=False))
                 break
             self._wait_cancel(0.35)
-            min_capture = self._ros_seconds()
-            wait_end = time.monotonic() + 1.2
+            wait_end = time.monotonic() + 1.4
+            post_valid = False
+            post_meta = {}
             while time.monotonic() < wait_end and not self._cancelled():
-                if self._collect_live_semantic_observations(min_capture=min_capture):
+                _, post_valid, post_meta = self._collect_live_semantic_bundle(min_capture=min_capture)
+                if post_valid:
                     break
                 self._wait_cancel(0.1)
+            peek_traces.append({
+                'peek_index': peeks, 'policy': peek_policy,
+                'recommended_rad': round(peek_rad, 4),
+                'recommended_deg': round(math.degrees(peek_rad), 2),
+                'turn_ok': True, 'turn_trace': turn_trace,
+                'post_turn_frame_valid': bool(post_valid),
+                'post_turn_frame_stamp': post_meta.get('capture_stamp'),
+                'post_turn_frame_reason': post_meta.get('reason'),
+            })
+            rospy.loginfo('ACTIVE_PEEK_TRACE %s', json.dumps(peek_traces[-1], ensure_ascii=False))
+        diag['peek_traces'] = peek_traces
         if proposal is None or self._cancelled():
             rospy.loginfo('RELOC10828 %s', json.dumps({
                 'mode': mode, 'status': status, 'confirmed': False, 'peeks': peeks,
@@ -2985,8 +3078,9 @@ class TcpControlServer(object):
         return math.atan2(math.sin(angle), math.cos(angle))
 
 
-    def _turn_measured(self, angle, speed, on_tick=None):
-        """Accumulate signed odom yaw across wraparound. Return an interruption reason."""
+    def _turn_measured(self, angle, speed, on_tick=None, trace=None):
+        """Accumulate signed odom yaw across wraparound. Return an interruption reason.
+        Target angle carries rotation direction (+ CCW / left, - CW / right); speed is magnitude."""
         direction = 1. if angle >= 0 else -1.
         twist = Twist()
         twist.angular.z = direction * abs(speed)
@@ -2996,6 +3090,8 @@ class TcpControlServer(object):
         previous = None
         source = None
         reason = '环视已取消'
+        first_nonzero_wz = None
+        completed = False
         try:
             while not rospy.is_shutdown() and not self._cancelled() and not self._permit_stopped:
                 now = time.monotonic()
@@ -3026,6 +3122,8 @@ class TcpControlServer(object):
                     turned += direction*delta
                 previous = yaw
                 if turned >= abs(angle)-.001:
+                    completed = True
+                    reason = None
                     return None
                 if turned-checkpoint >= .025:
                     checkpoint, last_progress = turned, now
@@ -3034,21 +3132,41 @@ class TcpControlServer(object):
                     break
                 with self._task_lock:
                     if self._cancelled() or self._permit_stopped:
+                        if self._permit_stopped:
+                            reason = '急停或许可停止'
                         break
+                    if first_nonzero_wz is None and abs(twist.angular.z) > 1e-9:
+                        first_nonzero_wz = float(twist.angular.z)
                     self.cmd_vel_pub.publish(twist)
                 if on_tick:
                     on_tick()
                 self._wait_cancel(.05)
         finally:
             self.cmd_vel_pub.publish(Twist())
-        rospy.logwarn('[环视10825] %s，实测 %.1f° / 目标 %.1f°', reason,
-                      math.degrees(turned), math.degrees(abs(angle)))
+            if trace is not None:
+                trace.update({
+                    'target_angle_rad': round(float(angle), 4),
+                    'target_angle_deg': round(math.degrees(float(angle)), 2),
+                    'direction': int(1 if direction >= 0 else -1),
+                    'first_nonzero_wz': round(first_nonzero_wz, 4) if first_nonzero_wz is not None else None,
+                    'measured_signed_rad': round(float(direction * turned), 4),
+                    'measured_signed_deg': round(math.degrees(float(direction * turned)), 2),
+                    'interrupted_reason': None if completed else reason,
+                    'zero_vel_published': True,
+                    'turn_end_ros_sec': round(float(self._ros_seconds()), 4),
+                })
+        rospy.logwarn('[环视10825] %s，实测 %+.1f° / 目标 %+.1f°', reason,
+                      math.degrees(direction * turned), math.degrees(angle))
         return reason
 
-    def _spin_angle(self, angle_rad, speed=None):
+    def _spin_angle(self, angle_rad, speed=None, trace=None):
         if abs(angle_rad) < 1e-3:
+            if trace is not None:
+                trace.update({'target_angle_rad': 0.0, 'direction': 1, 'first_nonzero_wz': 0.0,
+                              'measured_signed_rad': 0.0, 'interrupted_reason': None,
+                              'zero_vel_published': True, 'turn_end_ros_sec': round(float(self._ros_seconds()), 4)})
             return True
-        reason = self._turn_measured(angle_rad, speed or self.arrival_scan_speed)
+        reason = self._turn_measured(angle_rad, abs(speed) if speed else abs(self.arrival_scan_speed), trace=trace)
         self._wait_cancel(.2)
         return reason is None
 
@@ -4954,6 +5072,7 @@ class TcpControlServer(object):
                       meta.get('risk_coverage_pct', 0.0), meta.get('route_length_m', 0.0))
 
         reached = 0
+        reached_wps = []
         failed = 0
         patrol_reloc_used = 0
         for idx, wp in enumerate(route):
@@ -5002,6 +5121,7 @@ class TcpControlServer(object):
                 ok, detail = False, '定位证据未确认到达观测点'
             if ok:
                 reached += 1
+                reached_wps.append(wp)
                 self.cmd_vel_pub.publish(Twist())
                 self._push_json({
                     'type': 'patrol', 'state': 'scanning', 'mode': 'risk_patrol',
@@ -5018,22 +5138,33 @@ class TcpControlServer(object):
                     'message': '跳过「%s」：%s' % (label, detail),
                 })
 
+        unattempted = max(0, total - reached - failed)
+        exec_cov = planner.evaluate_route_coverage(grid, pose, reached_wps, semantic_objects=sem_anchors)
         if self._cancelled():
             state = 'error' if self._nav_blocked.is_set() else 'stopped'
             msg = self._blocked_reason or '巡航已停止'
-        elif reached > 0:
+        elif reached == total and total > 0:
             state = 'completed'
-            msg = '本轮巡航完成：到达 %d/%d 点，告警 %d 次' % (
+            msg = '本轮巡航全部完成：到达 %d/%d 点，告警 %d 次' % (
                 reached, total, self._patrol_alert_count)
+        elif reached > 0:
+            state = 'partial'
+            msg = '本轮巡航部分完成：到达 %d/%d 点（失败 %d，未尝试 %d），告警 %d 次' % (
+                reached, total, failed, unattempted, self._patrol_alert_count)
         else:
             state = 'error'
-            msg = '巡航未成功到达任何观测点（失败 %d/%d）' % (failed, total)
+            msg = '巡航未成功到达任何观测点（失败 %d/%d，未尝试 %d）' % (failed, total, unattempted)
         self._push_json({
             'type': 'patrol', 'state': state, 'mode': 'risk_patrol',
             'index': reached + failed, 'total': total,
-            'reached': reached, 'failed': failed,
+            'reached': reached, 'failed': failed, 'unattempted': unattempted,
+            'full_route_completed': bool(reached == total and total > 0),
             'alerts_detected': int(self._patrol_alert_count),
-            'coverage_pct': meta.get('coverage_pct', 0.0),
+            'planned_coverage_pct': meta.get('coverage_pct', 0.0),
+            'planned_risk_coverage_pct': meta.get('risk_coverage_pct', 0.0),
+            'executed_coverage_pct': exec_cov.get('executed_coverage_pct', 0.0),
+            'executed_risk_coverage_pct': exec_cov.get('executed_risk_coverage_pct', 0.0),
+            'coverage_pct': exec_cov.get('executed_coverage_pct', 0.0),
             'route_length_m': meta.get('route_length_m', 0.0),
             'message': msg,
         })
