@@ -2492,7 +2492,11 @@ class TcpControlServer(object):
                 if self._yolo_history and stamp <= self._yolo_history[-1][0]:
                     stamp = self._yolo_history[-1][0] + max(1e-6, abs(stamp) * 2.**-51)
                 self._yolo_history.append((stamp, data['detections'], fw))
-                self._yolo_meta[stamp] = {'id': oid, 'capture': capture, 'age': age, 'received': now}
+                self._yolo_meta[stamp] = {
+                    'id': oid, 'capture': capture, 'age': age, 'received': now,
+                    'degraded': bool(data.get('degraded', False)),
+                    'frame_invalid': bool(data.get('frame_invalid', False)),
+                }
                 while len(self._yolo_history) > self._yolo_history_max:
                     self._yolo_meta.pop(self._yolo_history.pop(0)[0], None)
                 self._data_reason = ''
