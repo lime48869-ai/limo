@@ -240,7 +240,10 @@ def fake_run(command, **kwargs):
         env["TMPDIR"] == env["TEMP"] == env["TMP"] and os.path.isdir(env["TMPDIR"]))
     chk("runner 子进程临时目录不同于父测试目录", env["TMPDIR"] != os.environ.get("TMPDIR"))
     chk("runner 阻断真实 ROS master", env.get("ROS_MASTER_URI") == "http://127.0.0.1:1")
-    chk("runner 子进程启用捕获与超时", kwargs["capture_output"] and kwargs["timeout"] > 0)
+    _captured_io = bool(kwargs.get("capture_output")) or (
+        kwargs.get("stdout") == runner.subprocess.PIPE and kwargs.get("stderr") == runner.subprocess.PIPE
+    )
+    chk("runner 子进程启用捕获与超时", _captured_io and kwargs["timeout"] > 0)
     return types.SimpleNamespace(returncode=0, stdout="==== 2/2 通过 ====\n", stderr="")
 
 with mock.patch.object(runner.subprocess, "run", side_effect=fake_run):

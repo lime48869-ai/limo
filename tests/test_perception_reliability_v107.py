@@ -464,7 +464,8 @@ class MapperReliability(OfflineCase):
         return Message(data=json.dumps({'detections': [self.det()], 'frame_width': 640,
                                        'frame_height': 480, 'frame_id': frame_id,
                                        'publisher_session': session, 'model_generation': generation,
-                                       'capture_stamp': capture, 'capture_age_sec': 0.0}))
+                                       'capture_stamp': capture, 'capture_age_sec': 0.0,
+                                       'coco_loaded': True, 'coco_inference_ok': True}))
 
     def entry(self, x, timestamp=100.0, key=('A', 1, 1), yaw=0.0):
         return self.sm.SemanticObjectEntry('refrigerator', x, 0.0, 0.9, timestamp,

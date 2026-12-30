@@ -97,7 +97,7 @@ def permit(node, cmd, epoch):
 
 def health(node, **changes):
     value = {'healthy': True, 'front_clear': True, 'rear_clear': False,
-             'spin_clear': True, 'mode': 'normal', 'age': 0.0}
+             'spin_clear': True, 'mode': 'normal', 'age': 0.0, 'scan_stamp': Clock.now}
     value.update(changes)
     node._health_cb(String(json.dumps(value)))
 
@@ -182,10 +182,12 @@ class GateTests(unittest.TestCase):
 
     def test_resume_clears_all_channels_but_duplicate_does_not(self):
         g = make_gate()
+        g.swept_retreat.update(0., 0., 0., Clock.now)
         for source in mod.PRIORITY:
             send(g, source, .1, .4)
         permit(g, 'resume', 2)
         self.assertTrue(all(m is None for m, _ in g.sources.values()))
+        g.swept_retreat.update(0., 0., 0., Clock.now)
         send(g, 'nav', .1)
         permit(g, 'resume', 2)
         self.assertIsNotNone(g.sources['nav'][0])

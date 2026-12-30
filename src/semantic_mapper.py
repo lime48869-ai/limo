@@ -450,18 +450,14 @@ class SemanticMapper:
             self._record_diagnostic('degraded_or_invalid_frame')
             rospy.logwarn_throttle(10, '[语义建图] 拒绝降质或无效检测帧，防止污染语义地图')
             return
-        if 'coco_loaded' in data:
-            cl = data.get('coco_loaded')
-            if not (type(cl) is bool and cl is True):
-                self._record_diagnostic('no_furniture_model')
-                rospy.logwarn_throttle(10, '[语义建图] 当前没有已加载的家居检测模型，无法录入家具位置')
-                return
-        if 'coco_inference_ok' in data:
-            ci = data.get('coco_inference_ok')
-            if not (type(ci) is bool and ci is True):
-                self._record_diagnostic('coco_inference_failed')
-                rospy.logwarn_throttle(10, '[语义建图] 家居模型推理未成功，拒绝入图')
-                return
+        if not (type(data.get('coco_loaded')) is bool and data.get('coco_loaded') is True):
+            self._record_diagnostic('no_furniture_model')
+            rospy.logwarn_throttle(10, '[语义建图] 当前没有已加载的家居检测模型，无法录入家具位置')
+            return
+        if not (type(data.get('coco_inference_ok')) is bool and data.get('coco_inference_ok') is True):
+            self._record_diagnostic('coco_inference_failed')
+            rospy.logwarn_throttle(10, '[语义建图] 家居模型推理未成功，拒绝入图')
+            return
         session = data.get('publisher_session')
         frame_id = data.get('frame_id')
         generation = data.get('model_generation')
@@ -662,7 +658,10 @@ class SemanticMapper:
         if (not isinstance(bb, (list, tuple)) or len(bb) != 4
                 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bb)):
             return None
-        x1, y1, x2, y2 = [float(v) for v in bb]
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bb]
+        except (TypeError, ValueError, OverflowError):
+            return None
         if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
                 or not 0.0 <= x1 < x2 <= frame_w or not 0.0 <= y1 < y2 <= frame_h):
             return None
@@ -670,27 +669,39 @@ class SemanticMapper:
 
     def _process_detections(self, detections, frame_w, frame_h, scan=None,
                             pose_map=None, timestamp=None, observation_key=None):
-        # Pre-parse all valid indoor furniture boxes in this frame so cross-class
-        # heavily-overlapping duplicates (e.g. armchair emitted as both chair 0.70
-        # and couch 0.61 on the same box) suppress only the strictly weaker label.
+        # Fail-closed whole-frame item validation (v10.14.0 M2/R1-M3):
+        # If ANY detection item in the frame has malformed/bool/overflowing fields,
+        # reject the ENTIRE frame so a corrupted competing box can never be silently
+        # dropped to let a weaker competing box upgrade to verified=True.
         parsed_valid = []
+        non_furniture_count = 0
         for det in detections:
-            if not isinstance(det, dict) or not isinstance(det.get('label'), str):
-                continue
+            if not isinstance(det, dict) or not isinstance(det.get('label'), str) or not det['label'].strip():
+                self._record_diagnostic('malformed_detection_item')
+                return
             label = det['label'].lower().strip()
             raw_conf = det.get('confidence', None)
             if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
-                continue
-            conf = float(raw_conf)
+                self._record_diagnostic('malformed_detection_item')
+                return
+            try:
+                conf = float(raw_conf)
+            except (TypeError, ValueError, OverflowError):
+                self._record_diagnostic('malformed_detection_item')
+                return
             if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
-                continue
+                self._record_diagnostic('malformed_detection_item')
+                return
             bb = self._valid_raw_bbox(det, frame_w, frame_h)
             if bb is None:
-                continue
+                self._record_diagnostic('malformed_detection_item')
+                return
             if label in INDOOR_WHITELIST and CATEGORY_LAYER.get(label, 0) > 0:
                 parsed_valid.append((det, label, conf, bb))
             else:
-                self._record_diagnostic('class_or_confidence')
+                non_furniture_count += 1
+        for _ in range(non_furniture_count):
+            self._record_diagnostic('class_or_confidence')
 
         for det, label, conf, bb in parsed_valid:
             if conf < self.min_confidence:

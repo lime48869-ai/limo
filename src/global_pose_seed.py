@@ -580,15 +580,43 @@ def _is_exterior_halo_pose(cells, w, h, res, ox, oy, x, y, n_rays=36):
 def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(),
                    mode='semantic', cancelled=lambda: False, diagnostics=None,
                    visual_frame_valid=None, use_neg_vis=None, peek_policy='recommended',
-                   peek_seed=0, use_bearing_bins=True, suppressed_neg_labels=None):
+                   peek_seed=0, use_bearing_bins=True, suppressed_neg_labels=None,
+                   scan_max_age_sec=None, scan_ros_now=None, scan_mono_now=None,
+                   scan_received_mono=None):
     """Global multi-resolution correlative scan matching + optional semantic disambiguation.
 
     Returns (proposal_dict_or_None, status, detail).
-    status in {'accepted_geo', 'accepted_semantic', 'ambiguous', 'weak', 'invalid', 'cancelled'}.
+    status in {'accepted_geo', 'accepted_semantic', 'ambiguous', 'weak', 'invalid', 'stale', 'cancelled'}.
     """
     t0 = time.monotonic()
     diag = diagnostics if diagnostics is not None else {}
     diag.clear()
+    # v10.14.0 (M3 / R1-M6): Consumer-side dual-clock scan freshness guard right at matcher entry.
+    if scan_max_age_sec is not None and scan is not None:
+        max_age = float(scan_max_age_sec)
+        if scan_ros_now is not None:
+            try:
+                st_obj = getattr(getattr(scan, 'header', None), 'stamp', None)
+                sc_st = float(st_obj.to_sec()) if st_obj is not None else None
+                now_r = float(scan_ros_now() if callable(scan_ros_now) else scan_ros_now)
+            except (TypeError, ValueError, AttributeError, OverflowError):
+                sc_st, now_r = None, float('nan')
+            if sc_st is not None:
+                ros_age = now_r - sc_st
+                diag['consumer_scan_ros_age_sec'] = round(ros_age, 4) if math.isfinite(ros_age) else None
+                if not math.isfinite(ros_age) or ros_age < 0.0 or ros_age > max_age:
+                    diag['rejected_stale_at_entry'] = True
+                    return None, 'stale', 'scan expired or rewound at matcher entry (ros_age=%s)' % str(ros_age)
+        if scan_mono_now is not None and scan_received_mono is not None:
+            try:
+                now_m = float(scan_mono_now() if callable(scan_mono_now) else scan_mono_now)
+                mono_age = now_m - float(scan_received_mono)
+            except (TypeError, ValueError, OverflowError):
+                mono_age = float('nan')
+            diag['consumer_scan_mono_age_sec'] = round(mono_age, 4) if math.isfinite(mono_age) else None
+            if not math.isfinite(mono_age) or mono_age < 0.0 or mono_age > max_age:
+                diag['rejected_stale_at_entry'] = True
+                return None, 'stale', 'scan monotonic age expired at matcher entry (mono_age=%s)' % str(mono_age)
     if (grid is None or scan is None or laser is None
             or not all(math.isfinite(v) for v in (scan.angle_min, scan.angle_increment,
                                                   scan.range_min, scan.range_max))
@@ -708,10 +736,13 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
             # cap at 0.80m instead of collapsing the full scan likelihood.
             dist_rob = np.minimum(dist, 0.80)
             scores = np.exp(inv_2s2_f * (dist_rob ** 2)).mean(axis=1)
-            fracs = (dist <= 0.25).mean(axis=1)
+            matched_arr = np.sum(dist <= 0.25, axis=1)
+            checked_cnt = int(dist.shape[1])
+            fracs = matched_arr / float(checked_cnt)
             i_max = int(np.argmax(scores))
             cand = (float(scores[i_max]), float(fracs[i_max]),
-                    (float(xs[i_max]), float(ys[i_max]), yaw))
+                    (float(xs[i_max]), float(ys[i_max]), yaw),
+                    int(matched_arr[i_max]), checked_cnt)
             if best is None or cand[0] > best[0]:
                 best = cand
         return best
@@ -746,9 +777,10 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
 
     refined_raw.sort(key=lambda item: item[0], reverse=True)
     hypotheses = []
-    for sc, frac, pose in refined_raw:
+    for item in refined_raw:
+        pose = item[2]
         if all(_distinct(pose, h_item[2], dist_tol=0.45, yaw_tol=0.35) for h_item in hypotheses):
-            hypotheses.append((sc, frac, pose))
+            hypotheses.append(item)
             if len(hypotheses) >= 8:
                 break
 
@@ -767,7 +799,7 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         })
         return None, 'weak', 'no footprint-clear global modes (%.0fms)' % elapsed_ms
 
-    best_geo, best_frac, best_pose = hypotheses[0]
+    best_geo, best_frac, best_pose, best_matched, best_checked = hypotheses[0]
     has_rival = len(hypotheses) > 1
     rival_geo = hypotheses[1][0] if has_rival else -1.0
     geo_gap = best_geo - rival_geo
@@ -784,15 +816,20 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'rival_geo': round(float(rival_geo), 4) if has_rival else None,
         'top_geo': round(best_geo, 4),
         'top_frac': round(best_frac, 4),
+        'top_matched': int(best_matched),
+        'top_checked': int(best_checked),
         'winner_geo': round(best_geo, 4),
         'winner_frac': round(best_frac, 4),
+        'winner_matched': int(best_matched),
+        'winner_checked': int(best_checked),
         'geo_gap': round(geo_gap, 4),
         'scoring_spec': {'max_beams': 120, 'endpoint_tol_m': 0.25},
         'elapsed_ms': round(elapsed_ms, 1),
         'top_hypotheses': [
-            {'geo': round(float(hs), 4), 'frac': round(float(hf), 4),
-             'x': round(float(hp[0]), 3), 'y': round(float(hp[1]), 3), 'yaw': round(float(hp[2]), 4)}
-            for hs, hf, hp in hypotheses[:6]
+            {'geo': round(float(h_it[0]), 4), 'frac': round(float(h_it[1]), 4),
+             'matched': int(h_it[3]), 'checked': int(h_it[4]),
+             'x': round(float(h_it[2][0]), 3), 'y': round(float(h_it[2][1]), 3), 'yaw': round(float(h_it[2][2]), 4)}
+            for h_it in hypotheses[:6]
         ],
     })
 
@@ -856,7 +893,7 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
     # Stage 3: Joint Geometric-Semantic Landmark Visibility & Bearing Scoring
     lambda_sem = 0.25
     scored = []
-    for geo_s, frac, pose in hypotheses:
+    for geo_s, frac, pose, matched_i, checked_i in hypotheses:
         if geo_s < best_geo - 0.15:
             continue
         if hsmcl_mode:
@@ -869,7 +906,7 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
                 include_movable=naive_sem, use_neg_vis=neg_vis_allowed,
                 suppressed_neg_labels=suppressed_neg_labels)
         total = geo_s + lambda_sem * sem_s
-        scored.append((total, geo_s, sem_s, sem_m, frac, pose))
+        scored.append((total, geo_s, sem_s, sem_m, frac, pose, matched_i, checked_i))
     scored.sort(key=lambda item: item[0], reverse=True)
     top = scored[0]
     fused_gap = top[0] - (scored[1][0] if len(scored) > 1 else -1.0)
@@ -882,6 +919,8 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'fused_gap': round(fused_gap, 4),
         'winner_geo': round(float(top[1]), 4),
         'winner_frac': round(float(top[4]), 4),
+        'winner_matched': int(top[6]),
+        'winner_checked': int(top[7]),
     })
     detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f vf=%d (%.0fms)'
               % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, int(frame_valid), elapsed_ms))
@@ -899,3 +938,6 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         policy=peek_policy, seed=peek_seed, use_bearing_bins=use_bearing_bins,
         diagnostics=diag)), 4)
     return None, 'ambiguous', detail + ' (still ambiguous)'
+
+
+propose_global._accepts_scan_age_guard = True

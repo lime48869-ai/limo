@@ -18,8 +18,10 @@ class ScanAlignment(object):
         self.field = None
         self.last_metrics = None
 
-    def check_detailed(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60):
-        """Return (ok, detail, metrics) with exact integer matched/checked counts (v10.13.0)."""
+    def check_detailed(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60,
+                       scan_max_age_sec=None, scan_ros_now=None, scan_mono_now=None,
+                       scan_received_mono=None):
+        """Return (ok, detail, metrics) with exact integer matched/checked counts (v10.13.0/v10.14.0)."""
         base_metrics = {
             'matched': 0,
             'checked': 0,
@@ -29,6 +31,30 @@ class ScanAlignment(object):
             'max_beams': 180,
             'valid_metrics': False,
         }
+        # v10.14.0 (M3 / R2-M1): Consumer-side dual-clock scan freshness guard right at matcher entry.
+        if scan_max_age_sec is not None and scan is not None:
+            max_age = float(scan_max_age_sec)
+            if scan_ros_now is not None:
+                try:
+                    st_obj = getattr(getattr(scan, 'header', None), 'stamp', None)
+                    sc_st = float(st_obj.to_sec()) if st_obj is not None else None
+                    now_r = float(scan_ros_now() if callable(scan_ros_now) else scan_ros_now)
+                except (TypeError, ValueError, AttributeError, OverflowError):
+                    sc_st, now_r = None, float('nan')
+                if sc_st is not None:
+                    ros_age = now_r - sc_st
+                    if not math.isfinite(ros_age) or ros_age < 0.0 or ros_age > max_age:
+                        self.last_metrics = dict(base_metrics)
+                        return False, 'scan expired or rewound at alignment entry (ros_age=%s)' % str(ros_age), dict(base_metrics)
+            if scan_mono_now is not None and scan_received_mono is not None:
+                try:
+                    now_m = float(scan_mono_now() if callable(scan_mono_now) else scan_mono_now)
+                    mono_age = now_m - float(scan_received_mono)
+                except (TypeError, ValueError, OverflowError):
+                    mono_age = float('nan')
+                if not math.isfinite(mono_age) or mono_age < 0.0 or mono_age > max_age:
+                    self.last_metrics = dict(base_metrics)
+                    return False, 'scan monotonic age expired at alignment entry (mono_age=%s)' % str(mono_age), dict(base_metrics)
         w, h, res, ox, oy, data = grid
         if (w <= 0 or h <= 0 or w*h > 2000000 or len(data) != w*h
                 or not all(math.isfinite(v) for v in (res, ox, oy, tolerance, min_fraction))
@@ -111,3 +137,6 @@ class ScanAlignment(object):
         ok, detail, _ = self.check_detailed(
             grid, scan, pose, laser_pose, tolerance=tolerance, min_fraction=min_fraction)
         return ok, detail
+
+
+ScanAlignment.check_detailed._accepts_scan_age_guard = True

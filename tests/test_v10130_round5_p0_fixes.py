@@ -739,7 +739,7 @@ class Round5P0DDockingSafetyTests(unittest.TestCase):
         raw_json = logged[0].split('NAV107 ', 1)[1]
         payload = json.loads(raw_json)
         self.assertEqual(payload['version'], 'v10.8.27')
-        self.assertEqual(payload['algo_release'], 'v10.13.0')
+        self.assertEqual(payload['algo_release'], tcp.ALGO_RELEASE)
         self.assertEqual(payload['task_id'], 'trial_u3_couch_01')
         self.assertTrue(payload['build_sha'])
         self.assertIn('vision_fault_gen', payload)

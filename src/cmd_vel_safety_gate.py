@@ -110,6 +110,8 @@ class CmdVelSafetyGate(object):
         self._automatic_reversing = False
         self.permit_epoch = -1
         self.stop_latched = True
+        self._health_seen_ok = False
+        self._forward_lock_needs_permit = False
         # Optional real bumper. When configured, require a periodic Bool heartbeat.
         self.bumper_topic = str(rospy.get_param('~bumper_topic', '')).strip()
         self.bumper_sample = None
@@ -215,48 +217,61 @@ class CmdVelSafetyGate(object):
                 self.swept_retreat.clear()
                 self.permit_epoch = epoch
                 self.stop_latched = True
+                self._forward_lock_needs_permit = False
                 self._clear_sources(reset_epoch=True)
                 self.pub.publish(Twist())
             elif epoch > self.permit_epoch:
                 self.retreat_trail.clear()
                 self.swept_retreat.clear()
                 self.permit_epoch = epoch
+                self._forward_lock_needs_permit = False
                 self._clear_sources(reset_epoch=True)
                 self.stop_latched = False
 
     def _health_cb(self, msg):
         with self._lock:
+            now = time.monotonic()
             try:
                 health = json.loads(msg.data, parse_constant=lambda s: (_ for _ in ()).throw(ValueError(s)))
+                if not isinstance(health, dict):
+                    raise ValueError('健康报文必须是对象')
                 if any(type(health[k]) is not bool for k in
                        ('healthy', 'front_clear', 'rear_clear', 'spin_clear')):
                     raise ValueError('健康字段必须是 bool')
                 if health['mode'] not in ('normal', 'narrow'):
                     raise ValueError('无效 mode')
                 for key in ('min', 'front_min', 'rear_min', 'near_forward_x', 'valid_beams'):
-                    if key in health and health[key] is not None and (not finite(health[key]) or health[key] < 0):
+                    if key in health and health[key] is not None and (
+                            type(health[key]) not in (int, float) or not finite(health[key]) or health[key] < 0):
                         raise ValueError('无效诊断数值')
-                if 'age' in health and (not finite(health['age']) or health['age'] < 0
-                                        or health['age'] > self.health_ttl):
-                    raise ValueError('采集已过期')
-                self.health = health
-                # The producer reports scan age at publication. Do not grant
-                # delayed / queued health samples a new full TTL on receipt.
-                age = float(health.get('age', 0.))
+                # v10.14.0 (M7 / health_input5): Strict timestamp & age contract.
+                # Require BOTH finite non-bool age AND finite non-bool scan_stamp;
+                # reject any future scan_stamp (ros_age < 0.0) or missing time evidence.
+                if 'age' not in health or type(health['age']) not in (int, float):
+                    raise ValueError('缺少或非法采集龄期 age')
+                age = float(health['age'])
+                if not finite(age) or age < 0.0 or age > self.health_ttl:
+                    raise ValueError('采集已过期或非法')
                 stamp = health.get('scan_stamp')
-                if stamp is not None:
-                    if type(stamp) not in (int, float) or not finite(stamp) or stamp <= 0:
-                        raise ValueError('无效采集时间')
-                    ros_age = rospy.Time.now().to_sec() - stamp
-                    if not finite(ros_age) or ros_age < -.05:
-                        raise ValueError('无效采集时间')
-                    age = max(age, ros_age)
-                self.health_stamp = time.monotonic() - age
-            except (ValueError, TypeError, KeyError):
+                if stamp is None or type(stamp) not in (int, float) or not finite(stamp) or stamp <= 0.0:
+                    raise ValueError('缺少或无效采集时间 scan_stamp')
+                ros_age = rospy.Time.now().to_sec() - float(stamp)
+                if not finite(ros_age) or ros_age < 0.0 or ros_age > self.health_ttl:
+                    raise ValueError('采集时间超前或已过期')
+                age = max(age, ros_age)
+                self.health = health
+                self.health_stamp = now - age
+            except (ValueError, TypeError, KeyError, OverflowError):
                 self.health = None
                 self.health_stamp = None
-            if not self._health_ok(time.monotonic()):
+            if self._health_ok(now):
+                self._health_seen_ok = True
+            else:
                 self._clear_sources()
+                # v10.14.0 (M7 / R3-M1): Latch stop on health loss after active operation
+                # when strict entry/automatic safety policy is enabled -> requires fresh permit!
+                if getattr(self, 'require_entry_policy', False) and self._health_seen_ok and not self.stop_latched:
+                    self.stop_latched = True
                 self.pub.publish(Twist())
 
     def _health_ok(self, now):
@@ -408,28 +423,41 @@ class CmdVelSafetyGate(object):
             if distance is not None and distance < .50:
                 vx = min(vx, .08)
                 flags.add('caution')
-        if getattr(self, 'require_entry_policy', False) and source in ('recovery', 'nav', 'explore') and vx > 0.:
+        if getattr(self, 'require_entry_policy', False) and source in ('recovery', 'nav', 'explore') and (vx > 0. or wz != 0.):
             now = time.monotonic()
             decision, width = self.entry_monitor.evaluate(now, rospy.Time.now().to_sec())
             odom = self.swept_retreat.last
-            had_entry = self.passage.entry is not None
-            memory_state = ('unknown' if decision == 'normal' and not math.isfinite(width)
-                            else decision)
-            self.passage.observe(memory_state, odom, now)
-            if not had_entry and self.passage.entry is not None:
-                rospy.loginfo('[窄区10825] 记录入口 odom=(%.3f,%.3f,%.3f) width=%s',
-                              *self.passage.entry, str(width))
             fresh_odom = odom is not None and 0. <= now-odom[3] <= .3
-            if decision in ('blocked', 'unavailable') or (decision == 'cautious' and not fresh_odom):
-                vx = 0.
-                wz = 0.
-                flags.add('entry')
-                rospy.logwarn_throttle(2., '[入口10825] 禁止前进 state=%s width=%s；窄区需要新鲜里程计',
-                                       decision, str(width))
-            elif decision == 'cautious':
-                vx = min(vx, .04)
-                wz = clamp(wz, -.12, .12)
-                flags.add('entry_caution')
+            if vx > 0.:
+                had_entry = self.passage.entry is not None
+                memory_state = ('unknown' if decision == 'normal' and not math.isfinite(width)
+                                else decision)
+                self.passage.observe(memory_state, odom, now)
+                if not had_entry and self.passage.entry is not None:
+                    rospy.loginfo('[窄区10825] 记录入口 odom=(%.3f,%.3f,%.3f) width=%s',
+                                  *self.passage.entry, str(width))
+                if decision in ('blocked', 'unavailable') or (decision == 'cautious' and not fresh_odom):
+                    vx = 0.
+                    wz = 0.
+                    flags.add('entry')
+                    rospy.logwarn_throttle(2., '[入口10825] 禁止前进 state=%s width=%s；窄区需要新鲜里程计',
+                                           decision, str(width))
+                elif decision == 'cautious':
+                    vx = min(vx, .04)
+                    wz = clamp(wz, -.12, .12)
+                    flags.add('entry_caution')
+            else:
+                # v10.14.0 (M5 / R3-M2): First pure turn (or reverse+turn) in a known narrow/blocked
+                # doorway MUST obey the exact same <40 cm double-zero and 40-50 cm |wz|<=0.12 limit!
+                if decision == 'blocked' or (decision == 'cautious' and not fresh_odom):
+                    vx = 0.
+                    wz = 0.
+                    flags.add('entry')
+                    rospy.logwarn_throttle(2., '[入口10825] 窄区/禁入区禁止纯转向 state=%s width=%s',
+                                           decision, str(width))
+                elif decision == 'cautious':
+                    wz = clamp(wz, -.12, .12)
+                    flags.add('entry_caution')
         if source == 'recovery' and vx == 0. and wz != 0. and getattr(self, 'require_entry_policy', False):
             snapshot = self.entry_monitor.escape_snapshot(time.monotonic(), rospy.Time.now().to_sec())
             if snapshot is not None:
@@ -460,6 +488,9 @@ class CmdVelSafetyGate(object):
             out = Twist()
             source, flags = None, set()
             if self.stop_latched or not self._health_ok(now):
+                if (not self._health_ok(now) and getattr(self, 'require_entry_policy', False)
+                        and self._health_seen_ok and not self.stop_latched):
+                    self.stop_latched = True
                 self._clear_sources()
             else:
                 source = pick_active(self.sources, now, self.ttl)
@@ -472,7 +503,13 @@ class CmdVelSafetyGate(object):
                     (odom is None or not 0 <= now-odom[3] <= .3)):
                 out = Twist()
                 flags.add('odom_unavailable')
-                rospy.logwarn_throttle(2., '[安全闸] source=%s /odom 缺失或采集已过期，输出零速', source)
+                # v10.14.0 (M7 / R3-M1): Wipe cached pre-outage commands unconditionally so
+                # returning odom alone can never auto-resume stale commands; latch stop under
+                # strict entry policy so a strictly newer permit is required to resume!
+                self._clear_sources()
+                if getattr(self, 'require_entry_policy', False):
+                    self.stop_latched = True
+                rospy.logwarn_throttle(2., '[安全闸] source=%s /odom 缺失或采集已过期，清空缓存并输出零速', source)
             stalled = self.command_progress.check(source,
                 (requested.linear.x, requested.angular.z) if requested is not None else (0., 0.),
                 (out.linear.x, out.angular.z), self.swept_retreat.last, now)
@@ -491,8 +528,16 @@ class CmdVelSafetyGate(object):
                 odom_stamp=self._odom_stamp)
             if not already_locked and contact == 'forward_response_low':
                 expected, measured = self.contact_guard.trigger_response
+                if getattr(self, 'require_entry_policy', False):
+                    self._forward_lock_needs_permit = True
+                self.sources['nav'] = [None, 0.0]
+                self.sources['explore'] = [None, 0.0]
                 rospy.logwarn('[防推物10827] source=%s 前进锁触发 指令累计=%.3fm 里程计前向进展=%.3fm',
                               source, expected, measured)
+            # v10.14.0 (M7 / R3-M1): Turning away clears contact_guard.block_pose for bounded
+            # escape, but automatic forward motion still requires a strictly newer resume permit!
+            if automatic and out.linear.x > 0. and self._forward_lock_needs_permit and not contact:
+                contact = 'permit_required_after_forward_lock'
             if automatic and out.linear.x > 0 and self.bumper_topic:
                 bumper = self.bumper_sample
                 if bumper is None or now-bumper[1] > .5:
@@ -531,7 +576,9 @@ class CmdVelSafetyGate(object):
                         preferred = -1 if self.sources['recovery'][0].angular.z < 0. else 1
                         advice['turn_wz'] = turn_choice(*snapshot, preferred=preferred)
                 # A physical forward lock survives zero commands between camera frames.
-                advice['forward_lock'] = self.contact_guard.reason if self.contact_guard.block_pose is not None else ''
+                advice['forward_lock'] = (
+                    self.contact_guard.reason if self.contact_guard.block_pose is not None
+                    else ('permit_required_after_forward_lock' if self._forward_lock_needs_permit else ''))
                 if self.bumper_topic:
                     bumper = self.bumper_sample
                     if bumper is None or now-bumper[1] > .5:
