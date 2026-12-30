@@ -444,10 +444,24 @@ class SemanticMapper:
         if not isinstance(data, dict):
             self._record_diagnostic('bad_envelope')
             return
-        if data.get('coco_loaded') is False:
-            self._record_diagnostic('no_furniture_model')
-            rospy.logwarn_throttle(10, '[语义建图] 当前没有已加载的家居检测模型，无法录入家具位置')
+        # Unified perception health contract (v10.13.0 / R1-M4):
+        # Reject degraded, invalid, or failed-inference frames BEFORE any map update.
+        if bool(data.get('degraded', False)) or bool(data.get('frame_invalid', False)):
+            self._record_diagnostic('degraded_or_invalid_frame')
+            rospy.logwarn_throttle(10, '[语义建图] 拒绝降质或无效检测帧，防止污染语义地图')
             return
+        if 'coco_loaded' in data:
+            cl = data.get('coco_loaded')
+            if not (type(cl) is bool and cl is True):
+                self._record_diagnostic('no_furniture_model')
+                rospy.logwarn_throttle(10, '[语义建图] 当前没有已加载的家居检测模型，无法录入家具位置')
+                return
+        if 'coco_inference_ok' in data:
+            ci = data.get('coco_inference_ok')
+            if not (type(ci) is bool and ci is True):
+                self._record_diagnostic('coco_inference_failed')
+                rospy.logwarn_throttle(10, '[语义建图] 家居模型推理未成功，拒绝入图')
+                return
         session = data.get('publisher_session')
         frame_id = data.get('frame_id')
         generation = data.get('model_generation')
@@ -457,9 +471,16 @@ class SemanticMapper:
             self._record_diagnostic('missing_frame_identity')
             return
         try:
-            capture = float(data['capture_stamp'])
-            age = float(data['capture_age_sec'])
-            frame_w, frame_h = int(data['frame_width']), int(data['frame_height'])
+            raw_cap = data['capture_stamp']
+            raw_age = data['capture_age_sec']
+            raw_fw = data['frame_width']
+            raw_fh = data['frame_height']
+            if any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   for v in (raw_cap, raw_age, raw_fw, raw_fh)):
+                raise TypeError('non-numeric or boolean metadata')
+            capture = float(raw_cap)
+            age = float(raw_age)
+            frame_w, frame_h = int(raw_fw), int(raw_fh)
         except (KeyError, ValueError, TypeError, OverflowError):
             self._record_diagnostic('missing_capture_metadata')
             return
@@ -570,7 +591,11 @@ class SemanticMapper:
 
     def _project_detection(self, det, frame_w, frame_h, scan=None, pose_map=None):
         try:
-            x1, y1, x2, y2 = [float(v) for v in det['bbox']]
+            bb = det['bbox']
+            if (not isinstance(bb, (list, tuple)) or len(bb) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bb)):
+                return None
+            x1, y1, x2, y2 = [float(v) for v in bb]
         except (KeyError, TypeError, ValueError):
             return None
         if (not all(math.isfinite(v) for v in (x1, y1, x2, y2)) or
@@ -619,19 +644,68 @@ class SemanticMapper:
         obj_yaw = math.atan2(robot_y - det_y, robot_x - det_x)
         return (det_x, det_y, depth, robot_pose, approach_bearing, obj_yaw)
 
+    @staticmethod
+    def _bbox_iou(b1, b2):
+        ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+        ix2, iy2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        a1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
+        a2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
+        union = a1 + a2 - inter
+        return inter / union if union > 0.0 else 0.0
+
+    @staticmethod
+    def _valid_raw_bbox(det, frame_w, frame_h):
+        bb = det.get('bbox') if isinstance(det, dict) else None
+        if (not isinstance(bb, (list, tuple)) or len(bb) != 4
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bb)):
+            return None
+        x1, y1, x2, y2 = [float(v) for v in bb]
+        if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
+                or not 0.0 <= x1 < x2 <= frame_w or not 0.0 <= y1 < y2 <= frame_h):
+            return None
+        return (x1, y1, x2, y2)
+
     def _process_detections(self, detections, frame_w, frame_h, scan=None,
                             pose_map=None, timestamp=None, observation_key=None):
+        # Pre-parse all valid indoor furniture boxes in this frame so cross-class
+        # heavily-overlapping duplicates (e.g. armchair emitted as both chair 0.70
+        # and couch 0.61 on the same box) suppress only the strictly weaker label.
+        parsed_valid = []
         for det in detections:
             if not isinstance(det, dict) or not isinstance(det.get('label'), str):
                 continue
             label = det['label'].lower().strip()
-            try:
-                conf = float(det.get('confidence', 0.0))
-            except (TypeError, ValueError):
+            raw_conf = det.get('confidence', None)
+            if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
                 continue
-            if (not math.isfinite(conf) or conf < self.min_confidence or label not in INDOOR_WHITELIST
-                    or CATEGORY_LAYER.get(label, 0) == 0):
+            conf = float(raw_conf)
+            if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+                continue
+            bb = self._valid_raw_bbox(det, frame_w, frame_h)
+            if bb is None:
+                continue
+            if label in INDOOR_WHITELIST and CATEGORY_LAYER.get(label, 0) > 0:
+                parsed_valid.append((det, label, conf, bb))
+            else:
                 self._record_diagnostic('class_or_confidence')
+
+        for det, label, conf, bb in parsed_valid:
+            if conf < self.min_confidence:
+                self._record_diagnostic('class_or_confidence')
+                continue
+            # v10.13.0 (R1-M1): Suppress weaker cross-class duplicate on the same box (IoU>=0.65).
+            suppressed = False
+            for _o_det, o_label, o_conf, o_bb in parsed_valid:
+                if o_label == label:
+                    continue
+                if o_conf > conf and self._bbox_iou(bb, o_bb) >= 0.65:
+                    suppressed = True
+                    break
+            if suppressed:
+                self._record_diagnostic('cross_class_overlap_suppressed')
                 continue
             result = self._project_detection(det, frame_w, frame_h, scan=scan, pose_map=pose_map)
             if result is None:

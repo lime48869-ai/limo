@@ -188,10 +188,19 @@ class ForwardLockError(RuntimeError):
 
 
 BRIDGE_VERSION = "v10.8.27"
-ALGO_RELEASE = "v10.10.0"
+ALGO_RELEASE = "v10.13.0"
 # Projection schema is independent of the software release; existing verified
 # v10.7 maps remain compatible. Do not invalidate coordinates on a version bump.
 SEMANTIC_PROJECTION_VERSION = "v10.7.0"
+
+# Canonical competing furniture labels for cross-class overlapping-box ambiguity guard (v10.13.0 R1-M1).
+_COMPETING_FURNITURE_LABELS = frozenset([
+    'chair', 'couch', 'sofa', 'bed', 'bench',
+    'dining table', 'table', 'desk',
+    'refrigerator', 'fridge', 'tv', 'tvmonitor',
+    'oven', 'microwave', 'sink', 'toilet',
+    'potted plant', 'plant', 'vase', 'door', 'clock',
+])
 
 # 包根目录（本文件位于 <pkg>/src/ 下）与默认日志目录（可被 launch 参数覆盖）
 PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -398,7 +407,12 @@ class TcpControlServer(object):
         # v10.0 默认 origin（起点先验）：车必须停在充电点(0,0,0)，发小协方差先验后转一圈并校验一致性；
         # global 仅作非默认高级兜底（APP 不暴露），前向180°雷达下全图撒粒子会自信收敛到错位姿，故不再默认
         self.reloc_mode = str(rospy.get_param('~reloc_mode', 'global')).lower()
-        self.local_seed_enabled = bool(rospy.get_param('~local_seed_enabled', True))
+        # v10.13.0 (P0-B / R1-M5 / R2-M1 / R3-M2): Decouple local seed, trusted origin prior,
+        # and global SemCSM seed. Arbitrary placement defaults local_seed_enabled=False and
+        # origin_prior_trusted=False while keeping global_seed_enabled=True.
+        self.local_seed_enabled = bool(rospy.get_param('~local_seed_enabled', False))
+        self.origin_prior_trusted = bool(rospy.get_param('~origin_prior_trusted', False))
+        self.global_seed_enabled = bool(rospy.get_param('~global_seed_enabled', True))
         self.reloc_spin_rate = float(rospy.get_param('~reloc_spin_rate', 0.35))
         self.reloc_spin_angle = float(rospy.get_param('~reloc_spin_angle', 2.0 * math.pi))
         self.reloc_max_peeks = max(0, int(rospy.get_param('~reloc_max_peeks', 1)))
@@ -581,6 +595,13 @@ class TcpControlServer(object):
         self.manual_command_timeout = min(self.manual_command_timeout, 0.75)
         self.max_manual_duration = min(self.max_manual_duration, 60.0)
         self._yolo_meta = {}
+        self._vision_fault_gen = 0
+        self._fault_frame_floor = {}
+        self._last_scan_gate_metrics = None
+        self._last_confirm_frames = None
+        self._last_global_seed_ambiguity = None
+        self._external_task_id = None
+        self._build_sha = self._load_build_revision()
         self._detection_session = None
         self._retired_sessions = set()
         self._detection_order = None
@@ -1900,8 +1921,22 @@ class TcpControlServer(object):
         return False
 
     @staticmethod
+    def _load_build_revision():
+        try:
+            rev_path = os.path.join(PKG_ROOT, 'BUILD_REVISION.txt')
+            if os.path.isfile(rev_path):
+                with open(rev_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    line = f.readline().strip()
+                    if line:
+                        return line
+        except Exception:
+            pass
+        return ALGO_RELEASE
+
+    @staticmethod
     def _valid_det_item(det_item, fw=None, fh=None):
-        """Strict item-level validation for /yolo_detections entries (v10.11.2 R1-M1/M5)."""
+        """Strict item-level validation for /yolo_detections entries (v10.13.0 R1-M3/R2-M7).
+        Rejects booleans, strings, non-finite coordinates, and out-of-image boxes."""
         if not isinstance(det_item, dict):
             return False
         raw_lbl = det_item['label'] if 'label' in det_item else det_item.get('class_name')
@@ -1910,21 +1945,17 @@ class TcpControlServer(object):
         if 'confidence' not in det_item:
             return False
         raw_c = det_item.get('confidence')
-        if isinstance(raw_c, bool):
+        if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)):
             return False
-        try:
-            conf = float(raw_c)
-        except (ValueError, TypeError):
-            return False
+        conf = float(raw_c)
         if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
             return False
         bb = det_item.get('bbox')
         if not isinstance(bb, (list, tuple)) or len(bb) != 4:
             return False
-        try:
-            x1, y1, x2, y2 = [float(v) for v in bb]
-        except (ValueError, TypeError):
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bb):
             return False
+        x1, y1, x2, y2 = [float(v) for v in bb]
         if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
             return False
         if x2 <= x1 or y2 <= y1 or y1 < 0.0 or x1 < 0.0:
@@ -1978,16 +2009,19 @@ class TcpControlServer(object):
         max_iters = max(2, int(max(0.0, float(timeout)) / 0.05) + 4)
         last_stamp = None
         last_age = float('inf')
+        self._last_fresh_scan_meta = None
         for _ in range(max_iters):
             if self._cancelled():
                 return None, last_stamp, last_age
             with self._scan_lock:
                 scan = self._latest_scan
+                smeta = dict(self._scan_meta) if isinstance(self._scan_meta, dict) else None
             age = self._scan_age()
             stamp = self._scan_stamp_sec(scan)
             last_stamp, last_age = stamp, age
             stamp_ok = (min_stamp is None) or (stamp is not None and stamp >= float(min_stamp))
             if scan is not None and math.isfinite(age) and age <= max_age and stamp_ok:
+                self._last_fresh_scan_meta = smeta
                 return scan, stamp, age
             if time.monotonic() >= end:
                 break
@@ -2166,6 +2200,9 @@ class TcpControlServer(object):
         diag = {}
         peeks = 0
         peek_traces = []
+        step_summaries = []
+        max_ambiguous_top_frac = 0.0
+        self._last_global_seed_ambiguity = None
         min_capture = None
         peek_policy = str(getattr(self, 'reloc_peek_policy', 'recommended')).lower()
         max_peeks = 0 if peek_policy == 'none' else max(0, int(getattr(self, 'reloc_max_peeks', 1)))
@@ -2176,24 +2213,28 @@ class TcpControlServer(object):
         for step_idx in range(max_peeks + 1):
             if self._cancelled():
                 return False
-            scan = scan_stamp = None
+            scan = scan_stamp = scan_meta = None
             live_obs = []
             frame_valid = False
             frame_meta = {'frame_valid': False, 'reason': 'geo_only'}
             reused_carried = False
             if carried_pair is not None:
-                c_scan, c_stamp, c_obs, c_valid, c_meta = carried_pair
+                c_scan, c_stamp, c_smeta, c_obs, c_valid, c_meta = carried_pair
                 carried_pair = None
                 c_ros_age = (self._ros_seconds() - float(c_stamp)) if c_stamp is not None else float('inf')
+                c_mono_age = ((c_smeta['age'] + (time.monotonic() - c_smeta['received']))
+                              if isinstance(c_smeta, dict) and 'age' in c_smeta and 'received' in c_smeta else 0.0)
                 c_min_ok = (min_capture is None) or (c_stamp is not None and float(c_stamp) >= float(min_capture))
                 if (c_scan is not None and math.isfinite(c_ros_age) and 0.0 <= c_ros_age <= 0.6
+                        and math.isfinite(c_mono_age) and c_mono_age <= 0.6
                         and self._scan_age() <= 0.6 and c_min_ok):
-                    scan, scan_stamp = c_scan, c_stamp
+                    scan, scan_stamp, scan_meta = c_scan, c_stamp, c_smeta
                     live_obs, frame_valid, frame_meta = c_obs, c_valid, c_meta
                     reused_carried = True
             if not reused_carried:
                 scan, scan_stamp, scan_age = self._wait_fresh_scan(
                     min_stamp=min_capture, max_age=0.6, timeout=1.5)
+                scan_meta = getattr(self, '_last_fresh_scan_meta', None)
                 if scan is None:
                     rospy.logwarn('[全局定位10828] step=%d 缺少新鲜/转后激光扫描(min_stamp=%s, scan_stamp=%s, age=%.3f)，中止匹配',
                                   step_idx, min_capture, scan_stamp, scan_age if math.isfinite(scan_age) else -1.0)
@@ -2212,38 +2253,61 @@ class TcpControlServer(object):
                                 min_stamp=min_capture, max_age=0.6, timeout=0.2)
                             if scan2 is not None:
                                 scan, scan_stamp = scan2, scan_stamp2
+                                scan_meta = getattr(self, '_last_fresh_scan_meta', None)
                             live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
                                 min_capture=min_capture, scan_stamp=scan_stamp)
                             if frame_valid:
                                 break
-            # R1-M2 strict pre-match scan freshness re-verification (never pass a scan that went stale while waiting for camera!)
-            scan_ros_age = (self._ros_seconds() - float(scan_stamp)) if scan_stamp is not None else float('inf')
-            scan_still_fresh = (
-                scan is not None
-                and math.isfinite(scan_ros_age) and 0.0 <= scan_ros_age <= 0.6
-                and self._scan_age() <= 0.6
-                and (min_capture is None or (scan_stamp is not None and float(scan_stamp) >= float(min_capture)))
-            )
-            if not scan_still_fresh:
+
+            def _scan_entry_ages(sc_stamp, sc_meta):
+                if sc_stamp is not None:
+                    r_age = self._ros_seconds() - float(sc_stamp)
+                elif min_capture is None:
+                    r_age = self._scan_age()
+                else:
+                    r_age = float('inf')
+                m_age = ((sc_meta['age'] + (time.monotonic() - sc_meta['received']))
+                         if isinstance(sc_meta, dict) and 'age' in sc_meta and 'received' in sc_meta else 0.0)
+                ok = (math.isfinite(r_age) and 0.0 <= r_age <= 0.6
+                      and math.isfinite(m_age) and m_age <= 0.6
+                      and max(r_age, m_age) <= 0.6
+                      and (min_capture is None or (sc_stamp is not None and float(sc_stamp) >= float(min_capture))))
+                return ok, r_age, m_age
+
+            # R1-M2 & R1-M7: Resolve TF extrinsics, then re-verify exact dual-clock scan
+            # freshness IMMEDIATELY BEFORE propose_global (catches 0.590s + 25ms preemption!).
+            laser = self._laser_pose_in_base(scan) if scan is not None else None
+            entry_ok, entry_ros_age, entry_mono_age = _scan_entry_ages(scan_stamp, scan_meta)
+            if not entry_ok or scan is None or laser is None:
+                min_newer = float(scan_stamp) + 1e-6 if scan_stamp is not None else min_capture
+                if min_capture is not None and (min_newer is None or float(min_capture) > min_newer):
+                    min_newer = float(min_capture)
                 scan_ref, stamp_ref, age_ref = self._wait_fresh_scan(
-                    min_stamp=min_capture, max_age=0.6, timeout=0.05)
+                    min_stamp=min_newer, max_age=0.6, timeout=0.05)
+                meta_ref = getattr(self, '_last_fresh_scan_meta', None)
                 if scan_ref is None:
-                    rospy.logwarn('[全局定位10828] step=%d 匹配前激光已过期(stamp=%s, ros_age=%.3f, scan_age=%.3f)，中止匹配',
+                    rospy.logwarn('[全局定位10828] step=%d 匹配入口前激光过期或TF缺失(stamp=%s, ros_age=%.3f, mono_age=%.3f, scan_age=%.3f)，中止匹配',
                                   step_idx, scan_stamp,
-                                  scan_ros_age if math.isfinite(scan_ros_age) else -1.0,
+                                  entry_ros_age if math.isfinite(entry_ros_age) else -1.0,
+                                  entry_mono_age if math.isfinite(entry_mono_age) else -1.0,
                                   age_ref if math.isfinite(age_ref) else -1.0)
                     if step_idx == 0:
                         return False
                     break
-                scan, scan_stamp = scan_ref, stamp_ref
+                scan, scan_stamp, scan_meta = scan_ref, stamp_ref, meta_ref
                 if use_sem:
                     live_obs, frame_valid, frame_meta = self._collect_live_semantic_bundle(
                         min_capture=min_capture, scan_stamp=scan_stamp)
-            laser = self._laser_pose_in_base(scan) if scan is not None else None
-            if scan is None or laser is None:
-                if step_idx == 0:
-                    return False
-                break
+                laser = self._laser_pose_in_base(scan) if scan is not None else None
+                entry_ok, entry_ros_age, entry_mono_age = _scan_entry_ages(scan_stamp, scan_meta)
+                if not entry_ok or scan is None or laser is None:
+                    rospy.logwarn('[全局定位10828] step=%d 重采后匹配入口前激光仍超0.60s(ros_age=%.3f, mono_age=%.3f)，中止匹配',
+                                  step_idx,
+                                  entry_ros_age if math.isfinite(entry_ros_age) else -1.0,
+                                  entry_mono_age if math.isfinite(entry_mono_age) else -1.0)
+                    if step_idx == 0:
+                        return False
+                    break
             used_scan_seq = getattr(getattr(scan, 'header', None), 'seq', None)
             try:
                 proposal, status, detail = propose_global(
@@ -2267,6 +2331,21 @@ class TcpControlServer(object):
             diag['used_scan_seq'] = used_scan_seq
             diag['used_frame_id'] = frame_meta.get('frame_id')
             diag['used_capture_stamp'] = frame_meta.get('capture_stamp')
+            diag['entry_scan_ros_age_sec'] = round(entry_ros_age, 4) if math.isfinite(entry_ros_age) else None
+            diag['entry_scan_mono_age_sec'] = round(entry_mono_age, 4) if math.isfinite(entry_mono_age) else None
+            step_tf = None
+            try:
+                _tf_val = float(diag.get('top_frac', 0.0))
+                if math.isfinite(_tf_val):
+                    step_tf = _tf_val
+            except (TypeError, ValueError):
+                step_tf = None
+            step_summaries.append({
+                'step': step_idx, 'status': status, 'top_frac': step_tf,
+                'top_geo': diag.get('top_geo'), 'single_mode_only': diag.get('single_mode_only'),
+            })
+            if status == 'ambiguous' and step_tf is not None:
+                max_ambiguous_top_frac = max(max_ambiguous_top_frac, step_tf)
             if step_idx > 0 and peek_traces:
                 peek_traces[-1]['matched_scan_stamp'] = scan_stamp
                 peek_traces[-1]['matched_scan_seq'] = used_scan_seq
@@ -2307,6 +2386,7 @@ class TcpControlServer(object):
             self._wait_cancel(0.35)
             post_scan, post_scan_stamp, _ = self._wait_fresh_scan(
                 min_stamp=min_capture, max_age=0.6, timeout=1.2)
+            post_scan_meta = getattr(self, '_last_fresh_scan_meta', None)
             wait_end = time.monotonic() + 1.4
             post_obs = []
             post_valid = False
@@ -2315,13 +2395,14 @@ class TcpControlServer(object):
                 if post_scan is None:
                     post_scan, post_scan_stamp, _ = self._wait_fresh_scan(
                         min_stamp=min_capture, max_age=0.6, timeout=0.1)
+                    post_scan_meta = getattr(self, '_last_fresh_scan_meta', None)
                 post_obs, post_valid, post_meta = self._collect_live_semantic_bundle(
                     min_capture=min_capture, scan_stamp=post_scan_stamp)
                 if post_valid and post_scan is not None:
                     break
                 self._wait_cancel(0.1)
             if post_scan is not None:
-                carried_pair = (post_scan, post_scan_stamp, post_obs, post_valid, post_meta)
+                carried_pair = (post_scan, post_scan_stamp, post_scan_meta, post_obs, post_valid, post_meta)
             peek_traces.append({
                 'peek_index': peeks, 'policy': peek_policy,
                 'recommended_rad': round(peek_rad, 4),
@@ -2337,16 +2418,21 @@ class TcpControlServer(object):
             })
             rospy.loginfo('ACTIVE_PEEK_TRACE %s', json.dumps(peek_traces[-1], ensure_ascii=False))
         diag['peek_traces'] = peek_traces
+        diag['step_summaries'] = step_summaries
         if proposal is None or self._cancelled():
-            if status == 'ambiguous':
-                try:
-                    tf = float(diag.get('top_frac', 0.0))
-                    if math.isfinite(tf):
-                        self._last_global_seed_ambiguous_top_frac = tf
-                except (TypeError, ValueError):
-                    pass
+            # v10.13.0 (R2-M2): Preserve the MAXIMUM unresolved ambiguous peak across all steps
+            # so a post-turn weak or lower-peak step can NEVER erase earlier high-match ambiguity.
+            self._last_global_seed_ambiguous_top_frac = max_ambiguous_top_frac
+            self._last_global_seed_ambiguity = {
+                'unresolved': bool(max_ambiguous_top_frac > 0.0),
+                'max_top_frac': max_ambiguous_top_frac,
+                'final_status': status,
+                'steps': step_summaries,
+                'scoring_spec': {'max_beams': 120, 'endpoint_tol_m': 0.25},
+            }
             rospy.loginfo('RELOC10828 %s', json.dumps({
                 'mode': mode, 'status': status, 'confirmed': False, 'peeks': peeks,
+                'max_ambiguous_top_frac': max_ambiguous_top_frac,
                 'elapsed_sec': round(time.monotonic() - t_start, 3), 'diag': diag,
             }, ensure_ascii=False))
             return False
@@ -2375,6 +2461,10 @@ class TcpControlServer(object):
             ok, align_detail = self._confirm_scan_alignment()
             if ok and self._reloc_converged() and self._pose_fresh():
                 self.reloc_quality = 'good'
+                self._last_global_seed_ambiguous_top_frac = 0.0
+                self._last_global_seed_ambiguity = {
+                    'unresolved': False, 'resolved_by': status, 'steps': step_summaries,
+                }
                 rospy.loginfo('[全局定位10828] 全局候选经AMCL及三帧验证通过: %s', align_detail)
                 rospy.loginfo('RELOC10828 %s', json.dumps({
                     'mode': mode, 'status': status, 'confirmed': True, 'peeks': peeks,
@@ -2382,6 +2472,12 @@ class TcpControlServer(object):
                     'proposal': proposal, 'align': align_detail, 'diag': diag,
                 }, ensure_ascii=False))
                 return True
+        if max_ambiguous_top_frac > 0.0:
+            self._last_global_seed_ambiguous_top_frac = max_ambiguous_top_frac
+            self._last_global_seed_ambiguity = {
+                'unresolved': True, 'max_top_frac': max_ambiguous_top_frac,
+                'final_status': status + '_unconfirmed', 'steps': step_summaries,
+            }
         rospy.logwarn('[全局定位10828] 全局候选未通过新帧验证，回退标准AMCL全局定位')
         rospy.loginfo('RELOC10828 %s', json.dumps({
             'mode': mode, 'status': status + '_unconfirmed', 'confirmed': False, 'peeks': peeks,
@@ -2404,14 +2500,23 @@ class TcpControlServer(object):
         self._cancel_goals()
         self._load_nav_origin()   # v10.2：AMCL先验/一致性校验/语义逆变换统一用建图原点 O
         self._last_global_seed_ambiguous_top_frac = 0.0
+        self._last_global_seed_ambiguity = None
         mode = self.reloc_mode if self.reloc_mode in ('global', 'origin') else 'global'
-        if mode == 'global' and getattr(self, 'local_seed_enabled', False):
-            if self._try_local_pose_seed():
-                return True, '激光候选初始化及AMCL多帧定位确认通过'
-            if self._cancelled():return False, '定位已取消'
-            if self._try_global_pose_seed():
-                return True, '全局语义辅助匹配初始化及AMCL多帧定位确认通过'
-            if self._cancelled():return False, '定位已取消'
+        if mode == 'global':
+            # v10.13.0 (P0-B): Local origin-neighborhood direct accept requires BOTH explicit
+            # local_seed_enabled AND explicit trusted origin prior (origin_prior_trusted=True).
+            # Global SemCSM proposal runs independently regardless of local_seed_enabled.
+            if getattr(self, 'local_seed_enabled', False) and getattr(self, 'origin_prior_trusted', False):
+                if self._try_local_pose_seed():
+                    return True, '激光候选初始化及AMCL多帧定位确认通过'
+                if self._cancelled():
+                    return False, '定位已取消'
+            if (getattr(self, 'global_seed_enabled', True)
+                    and getattr(self, 'global_seed_mode', 'semantic') != 'off'):
+                if self._try_global_pose_seed():
+                    return True, '全局语义辅助匹配初始化及AMCL多帧定位确认通过'
+                if self._cancelled():
+                    return False, '定位已取消'
         if mode == 'origin':
             self._publish_initial_pose()
             time.sleep(1.0)
@@ -2476,19 +2581,55 @@ class TcpControlServer(object):
                 rospy.logwarn("[导航-v10] 第%d圈后一致性校验未通过：%s，继续旋转…", attempt, detail)
             else:
                 if self._reloc_converged() and self._pose_fresh():
+                    self._last_confirm_frames = None
                     aligned, detail = self._confirm_scan_alignment()
-                    # Guard against AMCL collapsing into a weak local minimum (e.g. 72%)
-                    # after the global solver already proved high-match ambiguity (e.g. >=85%).
+                    # v10.13.0 (P0-B / R1-M5 / R2-M2 / R3-M2): Exact unrounded 3-frame
+                    # structured ratio verification against unresolved global ambiguous peak.
+                    # Never parse rounded % strings; require ALL 3 frames >= amb_peak - 0.07.
                     amb_peak = float(getattr(self, '_last_global_seed_ambiguous_top_frac', 0.0) or 0.0)
                     if aligned and amb_peak >= 0.85:
-                        m_pct = re.search(r'endpoint match\s+(\d+(?:\.\d+)?)%', str(detail))
-                        if m_pct:
-                            ratio = float(m_pct.group(1)) / 100.0
-                            if ratio < amb_peak - 0.07:
+                        min_req = amb_peak - 0.07
+                        frames = getattr(self, '_last_confirm_frames', None)
+                        if isinstance(frames, list):
+                            if len(frames) < 3 or any(
+                                    not isinstance(f, dict)
+                                    or not f.get('valid_metrics')
+                                    or type(f.get('matched')) is not int
+                                    or type(f.get('checked')) is not int
+                                    or f['checked'] <= 0
+                                    for f in frames):
                                 aligned = False
-                                detail = ('endpoint match %.0f%% below global ambiguous peak %.0f%% (%s)'
-                                          % (ratio * 100.0, amb_peak * 100.0, detail))
-                                rospy.logwarn('[定位10836] AMCL候选匹配率显著低于全局几何峰值，拒绝伪收敛：%s', detail)
+                                detail = ('endpoint match structured metrics missing below global ambiguous peak %.2f%% (%s)'
+                                          % (amb_peak * 100.0, detail))
+                                rospy.logwarn('[定位10836] AMCL三帧结构化指标缺失，拒绝伪收敛：%s', detail)
+                            else:
+                                frame_ratios = [
+                                    (f['matched'] / float(f['checked']), f['matched'], f['checked'])
+                                    for f in frames
+                                ]
+                                worst_ratio, wm, wc = min(frame_ratios, key=lambda item: item[0])
+                                if worst_ratio < min_req - 1e-12:
+                                    aligned = False
+                                    detail = ('endpoint match %.2f%% (%d/%d) below global ambiguous peak %.2f%% - 7.00%% = %.2f%% (%s)'
+                                              % (worst_ratio * 100.0, wm, wc, amb_peak * 100.0, min_req * 100.0, detail))
+                                    rospy.logwarn('[定位10836] AMCL候选精确三帧匹配率低于全局几何峰值保护门槛，拒绝伪收敛：%s', detail)
+                        else:
+                            # Fallback only when a unit test replaces _confirm_scan_alignment itself:
+                            # extract exact integer (matched/checked), never rounded %; fail-closed if absent.
+                            m_cnt = re.search(r'\((\d+)\s*/\s*(\d+)', str(detail))
+                            if not m_cnt or int(m_cnt.group(2)) <= 0:
+                                aligned = False
+                                detail = ('endpoint match exact counts missing below global ambiguous peak %.2f%% (%s)'
+                                          % (amb_peak * 100.0, detail))
+                                rospy.logwarn('[定位10836] AMCL详情缺精确分子分母，拒绝伪收敛：%s', detail)
+                            else:
+                                mc, cc = int(m_cnt.group(1)), int(m_cnt.group(2))
+                                ratio = mc / float(cc)
+                                if ratio < min_req - 1e-12:
+                                    aligned = False
+                                    detail = ('endpoint match %.2f%% (%d/%d) below global ambiguous peak %.2f%% - 7.00%% = %.2f%% (%s)'
+                                              % (ratio * 100.0, mc, cc, amb_peak * 100.0, min_req * 100.0, detail))
+                                    rospy.logwarn('[定位10836] AMCL候选精确匹配率低于全局几何峰值，拒绝伪收敛：%s', detail)
                     last_reason = detail
                     if aligned and self._reloc_converged() and self._pose_fresh():
                         self.reloc_quality = "good"
@@ -2672,13 +2813,24 @@ class TcpControlServer(object):
     # v10.0 视觉+激光双确认到达 / AprilTag 预留
     # ================================================================
     def _clear_vision_fault_barrier_locked(self, reason, session=None, generation=None, frame=None):
-        """Clear stale visual votes/binding when a newer or unorderable malformed packet arrives (v10.11.2)."""
+        """Clear stale visual votes/binding and advance monotonic fault generation (v10.13.0 R1-M2/M3)."""
+        self._vision_fault_gen = getattr(self, '_vision_fault_gen', 0) + 1
+        if (isinstance(session, str) and session
+                and type(generation) is int and type(frame) is int
+                and generation >= 0 and frame >= 0):
+            floors = getattr(self, '_fault_frame_floor', None)
+            if floors is None:
+                floors = {}
+                self._fault_frame_floor = floors
+            key = (session, generation)
+            floors[key] = max(floors.get(key, -1), frame)
         self._yolo_history = []
         self._yolo_meta.clear()
         self._target_binding = None
         self._data_reason = str(reason)
         self._vision_fault_source = {
             'reason': str(reason),
+            'fault_gen': self._vision_fault_gen,
             'session': session if isinstance(session, str) else None,
             'generation': generation if type(generation) is int else None,
             'frame_id': frame if type(frame) is int else None,
@@ -2687,10 +2839,9 @@ class TcpControlServer(object):
 
     def _yolo_detections_cb(self, msg):
         """订阅 detection_server 发布的 /yolo_detections (std_msgs/String JSON)。
-        格式：{detections:[{label/class_name, confidence, bbox:[x1,y1,x2,y2]}], frame_width}
-        仅缓存最近 N 帧，供到达状态机滑动窗口判断。
-        v10.11.2 (R1-M1/M5): 较新或不可排序的降质/畸形/非法元数据帧一律截断旧有效票，
-        同时严格忽略确认为迟到/退役会话的旧包，绝不污染新健康帧。
+        v10.13.0 (R1-M2/M3/R2-M7): 单调故障代次 + 每(session,gen)故障后frame_id水位线；
+        同戳/回退戳/高代次旧戳冲突一律触发故障屏障；生产契约强制可信宽高与非布尔有限数值bbox；
+        确认为严格迟到/退役会话/故障前的旧包忽略不污染新健康序列。
         """
         try:
             data = json.loads(msg.data)
@@ -2707,26 +2858,34 @@ class TcpControlServer(object):
                      and type(generation) is int and type(frame) is int
                      and generation >= 0 and frame >= 0)
         cap_raw = None
-        if 'capture_stamp' in data and not isinstance(data.get('capture_stamp'), bool):
-            try:
-                _cv = float(data['capture_stamp'])
-                if math.isfinite(_cv) and _cv > 0.0:
-                    cap_raw = _cv
-            except (ValueError, TypeError):
-                cap_raw = None
+        if ('capture_stamp' in data
+                and not isinstance(data.get('capture_stamp'), bool)
+                and isinstance(data.get('capture_stamp'), (int, float))):
+            _cv = float(data['capture_stamp'])
+            if math.isfinite(_cv) and _cv > 0.0:
+                cap_raw = _cv
         now = time.monotonic()
 
-        # Pre-check strictly older / retired packets BEFORE tripping fault barriers so
-        # delayed old packets can never poison a newer healthy sequence.
+        # Pre-check strictly older / retired / pre-fault packets BEFORE tripping fault barriers.
+        # Crucially: a NEWER frame_id or HIGHER model_generation with equal/rewound capture_stamp
+        # is a clock/sequence conflict and MUST trip the fault barrier instead of silent ignore!
         with self._yolo_lock:
             if has_order:
                 if session in self._retired_sessions:
+                    return
+                floor_id = getattr(self, '_fault_frame_floor', {}).get((session, generation))
+                if floor_id is not None and frame <= floor_id:
                     return
                 prev_ord = self._detection_order
                 if prev_ord is not None:
                     old_gen, old_frame, old_capture = prev_ord
                     if session == self._detection_session:
                         if generation < old_gen or (generation == old_gen and frame <= old_frame):
+                            return
+                        if cap_raw is not None and cap_raw <= old_capture:
+                            self._clear_vision_fault_barrier_locked(
+                                '帧序号或模型代次与采集戳冲突',
+                                session=session, generation=generation, frame=frame)
                             return
                     elif cap_raw is not None and cap_raw <= old_capture:
                         return
@@ -2736,7 +2895,10 @@ class TcpControlServer(object):
             if not metadata and self.require_detection_metadata:
                 raise ValueError('缺检测采集元数据，新旧检测节点不可混用')
             if metadata:
-                if isinstance(data['capture_stamp'], bool) or isinstance(data['capture_age_sec'], bool):
+                if (isinstance(data['capture_stamp'], bool)
+                        or isinstance(data['capture_age_sec'], bool)
+                        or not isinstance(data['capture_stamp'], (int, float))
+                        or not isinstance(data['capture_age_sec'], (int, float))):
                     raise ValueError('无效或过期检测元数据')
                 capture, age = float(data['capture_stamp']), float(data['capture_age_sec'])
                 ros_age = self._ros_seconds() - capture
@@ -2750,24 +2912,29 @@ class TcpControlServer(object):
 
             raw_dets = data.get('detections')
             dets_is_list = isinstance(raw_dets, list)
-            try:
-                fw = float(data.get('frame_width', 640.0))
-                fw_ok = (not isinstance(data.get('frame_width', 640.0), bool)) and math.isfinite(fw) and fw > 1.0
-            except (ValueError, TypeError):
+            raw_fw = data.get('frame_width', 640.0)
+            if isinstance(raw_fw, bool) or not isinstance(raw_fw, (int, float)):
                 fw, fw_ok = 0.0, False
-            if 'frame_height' in data:
-                try:
-                    raw_fh = data.get('frame_height')
-                    fh = float(raw_fh)
-                    fh_ok = (not isinstance(raw_fh, bool)) and math.isfinite(fh) and fh > 1.0
-                except (ValueError, TypeError):
-                    fh, fh_ok = None, False
             else:
-                fh, fh_ok = None, True
+                fw = float(raw_fw)
+                fw_ok = math.isfinite(fw) and fw > 1.0
+            if 'frame_height' in data:
+                raw_fh = data.get('frame_height')
+                if isinstance(raw_fh, bool) or not isinstance(raw_fh, (int, float)):
+                    fh, fh_ok = None, False
+                else:
+                    fh = float(raw_fh)
+                    fh_ok = math.isfinite(fh) and fh > 1.0
+            else:
+                fh = None
+                fh_ok = not bool(getattr(self, 'require_detection_metadata', True))
 
             with self._yolo_lock:
                 if metadata:
                     if session in self._retired_sessions:
+                        return
+                    floor_id = getattr(self, '_fault_frame_floor', {}).get((session, generation))
+                    if floor_id is not None and frame <= floor_id:
                         return
                     previous = self._detection_order
                     if previous is not None:
@@ -2775,13 +2942,19 @@ class TcpControlServer(object):
                         if session == self._detection_session:
                             if generation < old_gen or (generation == old_gen and frame <= old_frame):
                                 return
-                        if capture <= old_capture:
+                            if capture <= old_capture:
+                                self._clear_vision_fault_barrier_locked(
+                                    '帧序号或模型代次与采集戳冲突',
+                                    session=session, generation=generation, frame=frame)
+                                return
+                        elif capture <= old_capture:
                             return
                     if self._detection_session is not None and session != self._detection_session:
                         self._retired_sessions.add(self._detection_session)
                     if previous is not None and (session != self._detection_session or generation != old_gen):
                         self._yolo_history = []
                         self._yolo_meta.clear()
+                        self._target_binding = None
                     self._detection_session = session
                     self._detection_order = (generation, frame, capture)
                     oid = (session, generation, frame)
@@ -2793,12 +2966,17 @@ class TcpControlServer(object):
                     stamp = self._yolo_history[-1][0] + max(1e-6, abs(stamp) * 2.**-51)
 
                 malformed_dets = (not dets_is_list) or (not fw_ok) or (not fh_ok)
-                dets_store = raw_dets if dets_is_list else []
+                dets_store = []
                 if dets_is_list and fw_ok and fh_ok:
                     for det_item in raw_dets:
                         if not self._valid_det_item(det_item, fw, fh):
                             malformed_dets = True
+                            dets_store = []
                             break
+                        norm_item = dict(det_item)
+                        norm_item['confidence'] = float(det_item['confidence'])
+                        norm_item['bbox'] = [float(v) for v in det_item['bbox']]
+                        dets_store.append(norm_item)
                 meta_entry = {
                     'id': oid, 'capture': capture, 'age': age, 'received': now,
                     'frame_height': fh if (fh_ok and fh is not None) else None,
@@ -2811,6 +2989,17 @@ class TcpControlServer(object):
                     meta_entry['coco_loaded'] = data.get('coco_loaded')
                 if 'coco_inference_ok' in data:
                     meta_entry['coco_inference_ok'] = data.get('coco_inference_ok')
+                inv_reason = self._frame_invalid_reason(meta_entry)
+                if inv_reason is not None:
+                    self._vision_fault_gen = getattr(self, '_vision_fault_gen', 0) + 1
+                    self._target_binding = None
+                    if has_order:
+                        floors = getattr(self, '_fault_frame_floor', None)
+                        if floors is None:
+                            floors = {}
+                            self._fault_frame_floor = floors
+                        key = (session, generation)
+                        floors[key] = max(floors.get(key, -1), frame)
                 self._yolo_history.append((stamp, dets_store, fw if fw_ok else 0.0))
                 self._yolo_meta[stamp] = meta_entry
                 while len(self._yolo_history) > self._yolo_history_max:
@@ -2818,6 +3007,8 @@ class TcpControlServer(object):
                 if malformed_dets:
                     self._data_reason = ('检测格式错误' if not dets_is_list
                                          else ('无效画面尺寸' if (not fw_ok or not fh_ok) else '检测项畸形'))
+                elif inv_reason is not None:
+                    self._data_reason = '检测帧降质或无效(%s)' % inv_reason
                 else:
                     self._data_reason = ''
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
@@ -2852,23 +3043,63 @@ class TcpControlServer(object):
     def _valid_detections(self, dets, cats, fw, min_conf=None, fh=None):
         threshold = self.target_confidence if min_conf is None else float(min_conf)
         valid = []
+        competing = []
+        # Collect valid competing indoor furniture boxes in the same frame for
+        # cross-class overlapping identity conflict protection (v10.13.0 R1-M1).
         for det in dets:
-            try:
-                bb = det.get('bbox')
-                if (not self._match_target(det, cats) or float(det.get('confidence', 0)) < threshold
-                        or not math.isfinite(float(det.get('confidence', 0)))
-                        or not isinstance(bb, (list, tuple)) or len(bb) != 4):
-                    continue
-                x1, y1, x2, y2 = map(float, bb)
-                if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
-                        or not 0 <= x1 < x2 <= fw or not 0 <= y1 < y2):
-                    continue
-                if fh is not None and math.isfinite(float(fh)) and float(fh) > 1.0 and y2 > float(fh) + 1e-6:
-                    continue
-                valid.append(det)
-            except (ValueError, TypeError, AttributeError):
+            if not isinstance(det, dict):
                 continue
-        return valid
+            raw_lbl = det.get('label', det.get('class_name', ''))
+            if not isinstance(raw_lbl, str) or not raw_lbl.strip():
+                continue
+            raw_c = det.get('confidence', None)
+            if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)):
+                continue
+            conf = float(raw_c)
+            bb = det.get('bbox')
+            if (not math.isfinite(conf) or conf < 0.0 or conf > 1.0
+                    or not isinstance(bb, (list, tuple)) or len(bb) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bb)):
+                continue
+            x1, y1, x2, y2 = [float(v) for v in bb]
+            if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
+                    or not 0 <= x1 < x2 <= fw or not 0 <= y1 < y2):
+                continue
+            if fh is not None and math.isfinite(float(fh)) and float(fh) > 1.0 and y2 > float(fh) + 1e-6:
+                continue
+            lbl_l = raw_lbl.lower().strip()
+            if not self._match_target(det, cats):
+                if lbl_l in _COMPETING_FURNITURE_LABELS:
+                    competing.append((lbl_l, conf, (x1, y1, x2, y2)))
+                continue
+            if conf < threshold:
+                continue
+            norm_det = dict(det)
+            norm_det['confidence'] = conf
+            norm_det['bbox'] = [x1, y1, x2, y2]
+            valid.append((conf, (x1, y1, x2, y2), norm_det))
+        if not competing:
+            return [item[2] for item in valid]
+        out = []
+        for conf, b1, norm_det in valid:
+            suppressed = False
+            for _olbl, oconf, b2 in competing:
+                if oconf <= conf:
+                    continue
+                ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+                ix2, iy2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter <= 0.0:
+                    continue
+                a1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+                a2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+                union = a1 + a2 - inter
+                if union > 0.0 and (inter / union) >= 0.65:
+                    suppressed = True
+                    break
+            if not suppressed:
+                out.append(norm_det)
+        return out
 
     @staticmethod
     def _bbox_continuity(a, b, fw):
@@ -3220,20 +3451,29 @@ class TcpControlServer(object):
         try:
             laser_pose = self._laser_pose_in_base(scan)
             if laser_pose is None:
+                self._last_scan_gate_metrics = {'valid_metrics': False}
                 return False, '缺少base_link到激光帧的TF，无法投影激光端点'
             if not hasattr(self, '_alignment'):
                 self._alignment = ScanAlignment()
-            ok, detail = self._alignment.check(grid, scan, self.robot_pose, laser_pose)
+            if hasattr(self._alignment, 'check_detailed'):
+                ok, detail, metrics = self._alignment.check_detailed(grid, scan, self.robot_pose, laser_pose)
+                self._last_scan_gate_metrics = metrics
+            else:
+                ok, detail = self._alignment.check(grid, scan, self.robot_pose, laser_pose)
+                self._last_scan_gate_metrics = None
         except (ValueError, TypeError, AttributeError, IndexError, KeyError) as exc:
+            self._last_scan_gate_metrics = {'valid_metrics': False}
             return False, '定位投影数据无效：' + str(exc)
         rospy.loginfo('[定位10813] %s：%s', '匹配通过' if ok else '待重定位', detail)
         return ok, detail
 
     def _confirm_scan_alignment(self):
-        """Three consecutive distinct, post-stop scans; bounded and cancelable."""
+        """Three consecutive distinct, post-stop scans; records structured per-frame metrics (v10.13.0)."""
         last_id = None
         consecutive = 0
         last_pose = None
+        frame_metrics = []
+        self._last_confirm_frames = []
         detail = '等待停稳后的不同扫描帧'
         for _ in range(24):
             if self._cancelled():
@@ -3244,16 +3484,37 @@ class TcpControlServer(object):
             scan_id = meta.get('id')
             if scan_id is not None and scan_id != last_id:
                 last_id = scan_id
+                self._last_scan_gate_metrics = None
                 ok, detail = self._scan_map_gate(scan_snapshot=(scan, meta))
+                gm = getattr(self, '_last_scan_gate_metrics', None)
+                if isinstance(gm, dict):
+                    rec = dict(gm)
+                else:
+                    # Fallback only when _scan_map_gate is mocked in tests: extract exact (m/c), never rounded %.
+                    m_cnt = re.search(r'\((\d+)\s*/\s*(\d+)', str(detail))
+                    if m_cnt and int(m_cnt.group(2)) > 0:
+                        mc, cc = int(m_cnt.group(1)), int(m_cnt.group(2))
+                        rec = {'matched': mc, 'checked': cc, 'fraction': mc / float(cc), 'valid_metrics': True}
+                    else:
+                        rec = {'matched': None, 'checked': None, 'fraction': None, 'valid_metrics': False}
                 p = tuple(float(self.robot_pose.get(k, 0.)) for k in ('x', 'y', 'yaw'))
+                rec.update({'scan_id': scan_id, 'scan_stamp': meta.get('stamp'), 'pose': p})
                 if ok and last_pose is not None:
                     da = abs(math.atan2(math.sin(p[2]-last_pose[2]), math.cos(p[2]-last_pose[2])))
                     if math.hypot(p[0]-last_pose[0], p[1]-last_pose[1]) > .15 or da > .20:
                         consecutive = 0
+                        frame_metrics = []
                         detail = '停稳后定位仍在跳变，重新累计匹配帧'
-                consecutive = consecutive+1 if ok else 0
-                last_pose = p if ok else None
+                if ok:
+                    consecutive += 1
+                    frame_metrics.append(rec)
+                    last_pose = p
+                else:
+                    consecutive = 0
+                    frame_metrics = []
+                    last_pose = None
                 if consecutive >= 3:
+                    self._last_confirm_frames = list(frame_metrics[-3:])
                     return True, detail
             self._wait_cancel(.15)
         if consecutive:
@@ -3649,7 +3910,8 @@ class TcpControlServer(object):
                 break
             old_meta = self._yolo_meta.get(old_stamp, {'id': ('legacy', old_stamp), 'capture': None})
             if self._frame_invalid_reason(old_meta) is not None:
-                continue
+                # Never peer backward past a fault/degraded frame to resurrect pre-fault votes.
+                break
             seen, bearing, det = self._select_target(old_dets, target_cats, old_fw, hfov, old_meta['id'])
             if seen:
                 self._parsed_observation = dict(old_meta, det_age=self._frame_age(old_stamp),
@@ -3867,6 +4129,12 @@ class TcpControlServer(object):
         first_data_seen = False
         recovered_contact = False
         capture_after = None
+        _ylock = getattr(self, '_yolo_lock', None)
+        if _ylock is not None:
+            with _ylock:
+                last_fault_gen = getattr(self, '_vision_fault_gen', 0)
+        else:
+            last_fault_gen = getattr(self, '_vision_fault_gen', 0)
         try:
             while not rospy.is_shutdown():
                 now = time.monotonic()
@@ -3888,10 +4156,40 @@ class TcpControlServer(object):
                     self._publish_zero_vel()
                     self._recover_obstacle()
                     return False, '视觉对接受阻：速度闸持续拦截，已执行有界恢复'
+                # v10.13.0 (R1-M2): Detect any perception fault that arrived between ticks
+                # (even if a newer healthy frame arrived right after it!) and invalidate old votes.
+                if _ylock is not None:
+                    with _ylock:
+                        tick_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                else:
+                    tick_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                if tick_fault_gen != last_fault_gen:
+                    core.reset(now=now)
+                    self._target_binding = None
+                    last_fault_gen = tick_fault_gen
+                    first_data_seen = False
                 seen, bearing, fill_x, stale = self._parse_latest_frame(target_cats, hfov)
                 observation = self._parsed_observation
                 laser_d, scan_id, current_d, sync_delta, scan_age = self._paired_target_ranges(
                     observation.get('capture'), bearing if bearing is not None else 0.)
+                # v10.13.0 (R1-M2): Synchronously re-check fault generation AFTER range pairing
+                # and BEFORE core.observe / cmd_vel publish / DOCKED commit!
+                if _ylock is not None:
+                    with _ylock:
+                        post_pair_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                else:
+                    post_pair_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                if post_pair_fault_gen != tick_fault_gen:
+                    core.reset(now=time.monotonic())
+                    self._target_binding = None
+                    last_fault_gen = post_pair_fault_gen
+                    first_data_seen = False
+                    self._publish_zero_vel()
+                    self._nav107_log(label, 'FAULT_RESET', observation, scan_age, sync_delta,
+                                     False, True, bearing, laser_d, core, 0.0, 0.0,
+                                     '配距期间收到更新感知故障，已清空旧票并零速', scan_id, current_d)
+                    self._wait_cancel(0.1)
+                    continue
                 # Require both scans to agree on the docking band before using
                 # the older measurement for motion or arrival confirmation.
                 if bearing is not None:
@@ -3929,7 +4227,11 @@ class TcpControlServer(object):
                     # Require >= target_confidence inside the docking band before a continuous
                     # hysteresis track may sustain confirmation across minor confidence wobble.
                     stale = True
-                fresh = data_fresh and not stale
+                # v10.13.0 (P0-D / R1-M6 / R3-M3): On smooth outer-band crossing (laser_d > hi,
+                # current_d in [lo, hi]), keep tracking alive (no spurious mismatch abort) but
+                # NEVER advance forward (vx=0) and NEVER increment confirmation votes until the
+                # next fresh consistent in-band pair passes full map/pose/identity verification.
+                fresh = data_fresh and (not stale) and (not smooth_outer_entry)
                 if data_fresh and not first_data_seen:
                     core.reset(now=now)
                     first_data_seen = True
@@ -3956,10 +4258,11 @@ class TcpControlServer(object):
                 else:
                     missing_since = None
                 d = core.observe(seen, bearing, laser_d, now=now, fill_x=fill_x,
-                                 stale=stale, observation_id=observation.get('id', ('missing',)),
+                                 stale=(stale or smooth_outer_entry),
+                                 observation_id=observation.get('id', ('missing',)),
                                  scan_id=scan_id if scan_id is not None else ('missing',),
                                  observation_fresh=fresh, target_id=observation.get('target_id'))
-                vx = max(0.0, float(d.vx)) if data_fresh else 0.0
+                vx = 0.0 if smooth_outer_entry else (max(0.0, float(d.vx)) if data_fresh else 0.0)
                 wz = max(-cfg.max_wz, min(cfg.max_wz, float(d.wz))) if data_fresh else 0.0
                 if data_fresh and not d.done:
                     if seen and bearing is not None:
@@ -3968,13 +4271,15 @@ class TcpControlServer(object):
                         wz = max(-limit, min(limit, wz))
                     elif d.state == 'SEARCH' and self._dock_map_target is not None:
                         angle = self._map_target_bearing()
-                        # Allow delayed frames to arrive while stationary (loss_count < 3).
-                        # First orient toward the map target; once already facing within 0.14 rad
-                        # (or if still unseen after loss_count >= 12), allow a slow bounded local
-                        # pan so minor occlusions do not freeze SEARCH at wz=0 (never vx!).
-                        if d.loss_count < 3 or not wz:
+                        with self._task_lock:
+                            _h = getattr(self, '_health', None)
+                            spin_clear = bool(_h.get('spin_clear', True)) if isinstance(_h, dict) else True
+                        # v10.13.0 (P0-D / R1-M6): Bounded SEARCH pan requires BOTH fresh pose
+                        # (known map bearing angle is not None) AND spin_clear. Never blind-pan
+                        # when localization/bearing is unavailable.
+                        if d.loss_count < 3 or not wz or not self._pose_fresh() or angle is None or not spin_clear:
                             wz = 0.
-                        elif angle is not None and abs(angle) > .14 and d.loss_count < 12:
+                        elif abs(angle) > .14 and d.loss_count < 12:
                             wz = max(-.18, min(.18, angle))
                         elif d.loss_count >= 6:
                             wz = max(-.22, min(.22, wz))
@@ -3988,10 +4293,27 @@ class TcpControlServer(object):
                 with self._task_lock:
                     if self._cancelled():
                         return False, '视觉对接被用户停止'
+                    # Final synchronous fault-generation check right before velocity publish / DOCKED commit.
+                    if _ylock is not None:
+                        with _ylock:
+                            commit_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                    else:
+                        commit_fault_gen = getattr(self, '_vision_fault_gen', 0)
+                    if commit_fault_gen != tick_fault_gen:
+                        core.reset(now=time.monotonic())
+                        self._target_binding = None
+                        last_fault_gen = commit_fault_gen
+                        first_data_seen = False
+                        self.cmd_vel_pub.publish(Twist())
+                        self._wait_cancel(0.1)
+                        continue
                     twist = Twist()
                     twist.linear.x, twist.angular.z = vx, wz
                     self.cmd_vel_pub.publish(twist)
                 if d.done:
+                    if d.success and smooth_outer_entry:
+                        self._wait_cancel(0.1)
+                        continue
                     return d.success, ('视觉伺服对接成功：' if d.success else '视觉对接失败：') + (reason or d.reason)
                 self._wait_cancel(0.1)
             return False, '视觉对接被关闭'
@@ -4001,8 +4323,11 @@ class TcpControlServer(object):
     def _nav107_log(self, label, state, observation, scan_age, sync_delta,
                     seen, stale, bearing, distance, core, vx, wz, reason, scan_id, current_d):
         owner = self._current_task() or self._task_active or {}
+        task_id = owner.get('id') or getattr(self, '_external_task_id', None) or getattr(self, '_session_log_id', None)
         det = observation.get('det') or {}
-        payload = {'version': BRIDGE_VERSION, 'task_id': owner.get('id'), 'state': state,
+        payload = {'version': BRIDGE_VERSION, 'algo_release': ALGO_RELEASE,
+                   'build_sha': getattr(self, '_build_sha', ALGO_RELEASE),
+                   'task_id': task_id, 'state': state,
                    'target': observation.get('target_id'), 'label': label, 'bbox': det.get('bbox'),
                    'det_age': observation.get('det_age'), 'scan_age': scan_age,
                    'capture_sync_delta': sync_delta, 'observation_id': observation.get('id'),
@@ -4012,6 +4337,7 @@ class TcpControlServer(object):
                    'vx': vx, 'wz': wz, 'health': self._health, 'reason': reason,
                    'visual_track_id': observation.get('target_id'),
                    'map_instance_uid': getattr(self, '_dock_map_uid', None),
+                   'vision_fault_gen': getattr(self, '_vision_fault_gen', 0),
                    'forward_lock': self._retreat_advice.forward_lock(time.monotonic())}
         for key in ('det_age', 'scan_age'):
             if payload[key] is not None and not math.isfinite(payload[key]):
@@ -4615,8 +4941,9 @@ class TcpControlServer(object):
                         '导航栈或传感器未就绪'})
                     return False
                 ok, message = self._scan_map_gate()
-                if not self._pose_fresh() or not ok:
-                    rospy.logwarn('[导航10813] 当前定位不可复用，自动重新全图定位：%s', message)
+                if not self._pose_fresh() or getattr(self, 'reloc_quality', 'unknown') != 'good' or not ok:
+                    rospy.logwarn('[导航10813] 当前定位不可复用(quality=%s)，自动重新全图定位：%s',
+                                  getattr(self, 'reloc_quality', 'unknown'), message)
                     self.reloc_quality = 'poor'
                     if not self.reloc_spin_enabled:
                         ok, message = False, '当前位置需要重定位，但自动重定位被配置为关闭'

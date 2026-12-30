@@ -1,2 +1,2 @@
-v10.8.27 20261127-r4
-2026-11-27 hardware and navigation evidence audit
+v10.13.0 (protocol v10.8.27) 20261230-r5
+2026-12-30 Round-5 P0 remediation (decoupled global reloc, exact 3-frame AMCL guard, monotonic vision fault gen, unified perception contract, zero-vx crossing, cross-class overlap guard)

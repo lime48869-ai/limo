@@ -16,40 +16,57 @@ class ScanAlignment(object):
     def __init__(self):
         self.grid = None
         self.field = None
+        self.last_metrics = None
 
-    def check(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60):
+    def check_detailed(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60):
+        """Return (ok, detail, metrics) with exact integer matched/checked counts (v10.13.0)."""
+        base_metrics = {
+            'matched': 0,
+            'checked': 0,
+            'fraction': None,
+            'tolerance': float(tolerance) if isinstance(tolerance, (int, float)) and not isinstance(tolerance, bool) and math.isfinite(tolerance) else None,
+            'min_fraction': float(min_fraction) if isinstance(min_fraction, (int, float)) and not isinstance(min_fraction, bool) and math.isfinite(min_fraction) else None,
+            'max_beams': 180,
+            'valid_metrics': False,
+        }
         w, h, res, ox, oy, data = grid
         if (w <= 0 or h <= 0 or w*h > 2000000 or len(data) != w*h
                 or not all(math.isfinite(v) for v in (res, ox, oy, tolerance, min_fraction))
                 or not .01 <= res <= 1. or not 0 < tolerance <= .5
                 or not .5 <= min_fraction <= 1.):
-            return False, 'invalid map or alignment parameters'
+            self.last_metrics = dict(base_metrics)
+            return False, 'invalid map or alignment parameters', dict(base_metrics)
         if grid is not self.grid:
             cells = np.asarray(data).reshape(h, w)
             if (not np.all(np.isfinite(cells)) or np.any((cells < -1) | (cells > 100))
                     or not np.any(cells >= 65)):
-                return False, 'map has no occupied-cell evidence'
+                self.last_metrics = dict(base_metrics)
+                return False, 'map has no occupied-cell evidence', dict(base_metrics)
             self.field = distance_transform_edt(cells < 65) * res
             self.grid = grid
         values = tuple(float(pose[k]) for k in ('x', 'y', 'yaw')) + tuple(laser_pose)
         if not all(math.isfinite(v) for v in values):
-            return False, 'invalid pose'
+            self.last_metrics = dict(base_metrics)
+            return False, 'invalid pose', dict(base_metrics)
         rx, ry, yaw, lx, ly, la = values
         bx, by = math.floor((rx-ox)/res), math.floor((ry-oy)/res)
         if not (0 <= bx < w and 0 <= by < h and 0 <= data[by*w+bx] <= 25):
-            return False, 'estimated robot centre outside known free space'
+            self.last_metrics = dict(base_metrics)
+            return False, 'estimated robot centre outside known free space', dict(base_metrics)
         # A free centre and matching endpoints can still place the chassis
         # inside a wall/unknown cell. Reject that hypothesis before accepting
         # localization; use the same body model as object approach planning.
         cells = np.asarray(data).reshape(h, w)
         if not CruisePlanner.footprint_clear((cells >= 0) & (cells <= 25),
                                             res, ox, oy, rx, ry, yaw):
+            self.last_metrics = dict(base_metrics)
             return False, ('estimated robot footprint overlaps occupied/unknown map cells '
-                           'at (%.3f,%.3f,%.3f); retry localization' % (rx, ry, yaw))
+                           'at (%.3f,%.3f,%.3f); retry localization' % (rx, ry, yaw)), dict(base_metrics)
         if (not all(math.isfinite(v) for v in (scan.angle_min, scan.angle_increment,
                                                 scan.range_min, scan.range_max))
                 or scan.angle_increment <= 0 or scan.range_max <= scan.range_min):
-            return False, 'invalid scan geometry'
+            self.last_metrics = dict(base_metrics)
+            return False, 'invalid scan geometry', dict(base_metrics)
         sx = rx + math.cos(yaw)*lx - math.sin(yaw)*ly
         sy = ry + math.sin(yaw)*lx + math.cos(yaw)*ly
         checked = matched = 0
@@ -72,8 +89,25 @@ class ScanAlignment(object):
                     and self.field[gy, gx] <= tolerance):
                 matched += 1
         if checked < 20 or max(angles, default=0)-min(angles, default=0) < math.radians(45):
-            return False, 'insufficient angular/endpoint evidence (%d returns)' % checked
+            m = dict(base_metrics, matched=int(matched), checked=int(checked))
+            self.last_metrics = m
+            return False, 'insufficient angular/endpoint evidence (%d returns)' % checked, dict(m)
         fraction = matched/float(checked)
+        m = {
+            'matched': int(matched),
+            'checked': int(checked),
+            'fraction': float(fraction),
+            'tolerance': float(tolerance),
+            'min_fraction': float(min_fraction),
+            'max_beams': 180,
+            'valid_metrics': True,
+        }
+        self.last_metrics = m
         return fraction >= min_fraction, (
             'endpoint match %.0f%% (%d/%d, distance <= %.2fm, required %.0f%%)'
-            % (fraction*100, matched, checked, tolerance, min_fraction*100))
+            % (fraction*100, matched, checked, tolerance, min_fraction*100)), dict(m)
+
+    def check(self, grid, scan, pose, laser_pose, tolerance=.30, min_fraction=.60):
+        ok, detail, _ = self.check_detailed(
+            grid, scan, pose, laser_pose, tolerance=tolerance, min_fraction=min_fraction)
+        return ok, detail

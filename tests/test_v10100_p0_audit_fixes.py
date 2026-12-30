@@ -599,7 +599,7 @@ class TestV10100P0AuditFixes(unittest.TestCase):
                 pkt = {
                     'publisher_session': 'probe', 'model_generation': 1, 'frame_id': 10 + i,
                     'capture_stamp': 499.5 + 0.2 * i, 'capture_age_sec': 0.5 - 0.2 * i,
-                    'frame_width': 640, 'coco_loaded': True, 'coco_inference_ok': True,
+                    'frame_width': 640, 'frame_height': 480, 'coco_loaded': True, 'coco_inference_ok': True,
                     'detections': [],
                 }
                 pkt.update(fr)
@@ -1068,7 +1068,7 @@ class TestV10100P0AuditFixes(unittest.TestCase):
         n._reloc_converged = lambda: True
         n._pose_fresh = lambda: True
         n._push_json = lambda d: None
-        # Weak 72% AMCL local minimum (< 95% - 12% = 83%) -> rejected!
+        # Weak 72% AMCL local minimum (130/180 = 72.22% < 95% - 7% = 88%) -> rejected!
         n._confirm_scan_alignment = lambda: (True, 'endpoint match 72% (130/180, distance <= 0.30m, required 60%)')
         ok_bad, msg_bad = n._relocalize_spin()
         self.assertFalse(ok_bad, '72%% AMCL fallback must be rejected after 95%% global peak: %s' % msg_bad)

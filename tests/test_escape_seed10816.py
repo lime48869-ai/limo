@@ -88,7 +88,7 @@ class SeedRuntime(unittest.TestCase):
         self.assertEqual(len(n.initialpose_pub.msgs), 1)
 
     def test_successful_local_seed_skips_global_spin_failure_falls_back(self):
-        n = self.prepare_reloc(); n.local_seed_enabled = True
+        n = self.prepare_reloc(); n.local_seed_enabled = True; n.origin_prior_trusted = True
         n._try_local_pose_seed = mock.Mock(return_value=True)
         n._spin_once = mock.Mock(return_value=None)
         n._request_global_localization = mock.Mock(return_value=True)

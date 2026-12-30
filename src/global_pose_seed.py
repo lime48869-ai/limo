@@ -717,6 +717,9 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         return best
 
     refined_raw = []
+    raw_refined_count = 0
+    footprint_rejected = 0
+    exterior_halo_rejected = 0
     has_unknown_cells = bool(np.any(cells < 0))
     t_mid = np.linspace(-0.21, 0.21, 7)
     a_mid = np.linspace(-math.radians(10.0), math.radians(10.0), 7)
@@ -732,9 +735,12 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         if r2 == 'cancelled':
             return None, 'cancelled', 'cancelled'
         cand = r2 if (r2 is not None and r2[0] >= r1[0]) else r1
+        raw_refined_count += 1
         if not CruisePlanner.footprint_clear(free, res, ox, oy, cand[2][0], cand[2][1], cand[2][2]):
+            footprint_rejected += 1
             continue
         if has_unknown_cells and _is_exterior_halo_pose(cells, w, h, res, ox, oy, cand[2][0], cand[2][1]):
+            exterior_halo_rejected += 1
             continue
         refined_raw.append(cand)
 
@@ -748,19 +754,40 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if not hypotheses:
+        diag.update({
+            'mode': mode,
+            'coarse_positions': int(len(cxs)),
+            'raw_refined_count': int(raw_refined_count),
+            'footprint_rejected': int(footprint_rejected),
+            'exterior_halo_rejected': int(exterior_halo_rejected),
+            'refined_modes': 0,
+            'single_mode_only': False,
+            'scoring_spec': {'max_beams': 120, 'endpoint_tol_m': 0.25},
+            'elapsed_ms': round(elapsed_ms, 1),
+        })
         return None, 'weak', 'no footprint-clear global modes (%.0fms)' % elapsed_ms
 
     best_geo, best_frac, best_pose = hypotheses[0]
-    rival_geo = hypotheses[1][0] if len(hypotheses) > 1 else -1.0
+    has_rival = len(hypotheses) > 1
+    rival_geo = hypotheses[1][0] if has_rival else -1.0
     geo_gap = best_geo - rival_geo
 
     diag.update({
         'mode': mode,
         'coarse_positions': int(len(cxs)),
+        'raw_refined_count': int(raw_refined_count),
+        'footprint_rejected': int(footprint_rejected),
+        'exterior_halo_rejected': int(exterior_halo_rejected),
         'refined_modes': len(hypotheses),
+        'single_mode_only': not has_rival,
+        'has_rival': bool(has_rival),
+        'rival_geo': round(float(rival_geo), 4) if has_rival else None,
         'top_geo': round(best_geo, 4),
         'top_frac': round(best_frac, 4),
+        'winner_geo': round(best_geo, 4),
+        'winner_frac': round(best_frac, 4),
         'geo_gap': round(geo_gap, 4),
+        'scoring_spec': {'max_beams': 120, 'endpoint_tol_m': 0.25},
         'elapsed_ms': round(elapsed_ms, 1),
         'top_hypotheses': [
             {'geo': round(float(hs), 4), 'frac': round(float(hf), 4),
@@ -853,6 +880,8 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         'sem_matches': int(top[3]),
         'sem_contrast': round(sem_contrast, 4),
         'fused_gap': round(fused_gap, 4),
+        'winner_geo': round(float(top[1]), 4),
+        'winner_frac': round(float(top[4]), 4),
     })
     detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f vf=%d (%.0fms)'
               % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, int(frame_valid), elapsed_ms))

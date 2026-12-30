@@ -242,7 +242,7 @@ def yolo(label="refrigerator", cx=320.0, fw=640.0):
     _frame_seq[0] += 1
     data = {"detections": [{"label": label, "confidence": 0.9,
                             "bbox": [cx - 50.0, 200.0, cx + 50.0, 400.0]}],
-            "frame_width": fw,
+            "frame_width": fw, "frame_height": 480,
             "frame_id": _frame_seq[0], "capture_stamp": _capture_start + _frame_seq[0] * 0.0001,
             "capture_age_sec": 0.0, "model_generation": 1,
             "publisher_session": "test-session",

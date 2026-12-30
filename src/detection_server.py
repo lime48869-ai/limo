@@ -888,19 +888,22 @@ class DetectionServer(object):
             seen_danger = [lbl for lbl, _, _, _, _, _ in raw_items if self.is_danger(lbl)]
             confirmed_fire = self.hazard_filter.update(seen_danger, frame_id=frame_id)
 
+        model_dets = []
+        next_det_id = det_id
         for label, c, x1, y1, x2, y2 in raw_items:
             raw_danger = self.is_danger(label)
             if kind == 'fire' and confirmed_fire is not None and raw_danger:
                 danger = label in confirmed_fire
             else:
                 danger = raw_danger
-            det_id += 1
-            detections.append({
-                "id": det_id, "label": label, "confidence": round(c, 2),
+            next_det_id += 1
+            self._draw_box(annotated, x1, y1, x2, y2, "%s %.2f" % (label, c), danger)
+            model_dets.append({
+                "id": next_det_id, "label": label, "confidence": round(c, 2),
                 "danger": danger, "bbox": [x1, y1, x2, y2],
             })
-            self._draw_box(annotated, x1, y1, x2, y2, "%s %.2f" % (label, c), danger)
-        return det_id
+        detections.extend(model_dets)
+        return next_det_id
 
     def _parse_pose(self, result, annotated, detections, det_id,
                     fall_detector=None, frame_id=None):
@@ -918,6 +921,8 @@ class DetectionServer(object):
             fall_detector.evaluate([], [], [], frame_id=frame_id)
             return det_id
         downs = fall_detector.evaluate(xyxy, kp_xy, kp_conf, frame_id=frame_id)
+        model_dets = []
+        next_det_id = det_id
         for i, b in enumerate(xyxy):
             x1, y1, x2, y2 = [int(v) for v in b]
             c = float(boxes.conf[i].item()) if boxes.conf is not None else 0.5
@@ -925,17 +930,18 @@ class DetectionServer(object):
             # 已确认摔倒才报警；未确认时显示 person
             label = "person_fallen" if (down and fall_detector.fall_active) else "person"
             danger = label == "person_fallen"
-            det_id += 1
-            detections.append({
-                "id": det_id, "label": label, "confidence": round(c, 2),
+            next_det_id += 1
+            self._draw_skeleton(annotated, kp_xy[i], kp_conf[i])
+            self._draw_box(annotated, x1, y1, x2, y2,
+                           "%s %.2f" % (label, c), danger)
+            model_dets.append({
+                "id": next_det_id, "label": label, "confidence": round(c, 2),
                 "danger": danger, "bbox": [x1, y1, x2, y2],
                 "fall_instance_guaranteed": False,
                 "fall_confirmation_scope": "scene",
             })
-            self._draw_skeleton(annotated, kp_xy[i], kp_conf[i])
-            self._draw_box(annotated, x1, y1, x2, y2,
-                           "%s %.2f" % (label, c), danger)
-        return det_id
+        detections.extend(model_dets)
+        return next_det_id
 
     def _draw_box(self, img, x1, y1, x2, y2, text, danger):
         color = (0, 0, 255) if danger else (0, 200, 0)
