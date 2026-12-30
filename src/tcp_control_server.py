@@ -34,6 +34,7 @@ TCP 控制服务端（端口 8889，常驻桥核心）
 import json
 import math
 import os
+import re
 import signal
 import socket
 import struct
@@ -2127,6 +2128,7 @@ class TcpControlServer(object):
     def _try_global_pose_seed(self):
         """SemCSM-AMCL: Global multi-resolution correlative scan matching + monocular
         semantic landmark disambiguation, still certified by AMCL + 3-frame ScanAlignment."""
+        self._last_global_seed_ambiguous_top_frac = 0.0
         mode = getattr(self, 'global_seed_mode', 'off')
         if mode not in ('geo', 'semantic', 'semantic_naive', 'semantic_pos_only', 'hsmcl'):
             return False
@@ -2336,6 +2338,13 @@ class TcpControlServer(object):
             rospy.loginfo('ACTIVE_PEEK_TRACE %s', json.dumps(peek_traces[-1], ensure_ascii=False))
         diag['peek_traces'] = peek_traces
         if proposal is None or self._cancelled():
+            if status == 'ambiguous':
+                try:
+                    tf = float(diag.get('top_frac', 0.0))
+                    if math.isfinite(tf):
+                        self._last_global_seed_ambiguous_top_frac = tf
+                except (TypeError, ValueError):
+                    pass
             rospy.loginfo('RELOC10828 %s', json.dumps({
                 'mode': mode, 'status': status, 'confirmed': False, 'peeks': peeks,
                 'elapsed_sec': round(time.monotonic() - t_start, 3), 'diag': diag,
@@ -2394,6 +2403,7 @@ class TcpControlServer(object):
             return self._relocalize_spin_carto()
         self._cancel_goals()
         self._load_nav_origin()   # v10.2：AMCL先验/一致性校验/语义逆变换统一用建图原点 O
+        self._last_global_seed_ambiguous_top_frac = 0.0
         mode = self.reloc_mode if self.reloc_mode in ('global', 'origin') else 'global'
         if mode == 'global' and getattr(self, 'local_seed_enabled', False):
             if self._try_local_pose_seed():
@@ -2467,6 +2477,18 @@ class TcpControlServer(object):
             else:
                 if self._reloc_converged() and self._pose_fresh():
                     aligned, detail = self._confirm_scan_alignment()
+                    # Guard against AMCL collapsing into a weak local minimum (e.g. 72%)
+                    # after the global solver already proved high-match ambiguity (e.g. >=85%).
+                    amb_peak = float(getattr(self, '_last_global_seed_ambiguous_top_frac', 0.0) or 0.0)
+                    if aligned and amb_peak >= 0.85:
+                        m_pct = re.search(r'endpoint match\s+(\d+(?:\.\d+)?)%', str(detail))
+                        if m_pct:
+                            ratio = float(m_pct.group(1)) / 100.0
+                            if ratio < amb_peak - 0.07:
+                                aligned = False
+                                detail = ('endpoint match %.0f%% below global ambiguous peak %.0f%% (%s)'
+                                          % (ratio * 100.0, amb_peak * 100.0, detail))
+                                rospy.logwarn('[定位10836] AMCL候选匹配率显著低于全局几何峰值，拒绝伪收敛：%s', detail)
                     last_reason = detail
                     if aligned and self._reloc_converged() and self._pose_fresh():
                         self.reloc_quality = "good"
@@ -3875,9 +3897,12 @@ class TcpControlServer(object):
                 if bearing is not None:
                     bearing -= self._heading_change(observation.get('capture'))
                 lo, hi = core.arrival_band()
+                smooth_outer_entry = (laser_d is not None and current_d is not None and
+                                      laser_d > hi and lo <= current_d <= hi and
+                                      abs(current_d - laser_d) <= .10)
                 ranges_ok = (laser_d is not None and current_d is not None and
                              current_d >= cfg.arrive_min and
-                             (lo <= laser_d <= hi) == (lo <= current_d <= hi) and
+                             ((lo <= laser_d <= hi) == (lo <= current_d <= hi) or smooth_outer_entry) and
                              (laser_d < lo) == (current_d < lo))
                 if ranges_ok and cfg.furniture_view_max and lo <= laser_d <= hi:
                     ranges_ok = abs(current_d-laser_d) <= .10
@@ -3943,10 +3968,18 @@ class TcpControlServer(object):
                         wz = max(-limit, min(limit, wz))
                     elif d.state == 'SEARCH' and self._dock_map_target is not None:
                         angle = self._map_target_bearing()
-                        # Allow delayed frames to arrive while stationary. The map may
-                        # orient the camera, never authorize translation or arrival.
-                        wz = (max(-.18, min(.18, angle)) if d.loss_count >= 3
-                              and angle is not None and abs(angle) > .14 and wz else 0.)
+                        # Allow delayed frames to arrive while stationary (loss_count < 3).
+                        # First orient toward the map target; once already facing within 0.14 rad
+                        # (or if still unseen after loss_count >= 12), allow a slow bounded local
+                        # pan so minor occlusions do not freeze SEARCH at wz=0 (never vx!).
+                        if d.loss_count < 3 or not wz:
+                            wz = 0.
+                        elif angle is not None and abs(angle) > .14 and d.loss_count < 12:
+                            wz = max(-.18, min(.18, angle))
+                        elif d.loss_count >= 6:
+                            wz = max(-.22, min(.22, wz))
+                        else:
+                            wz = 0.
                         vx = 0.
                 if d.state != diag['state'] or now - diag['t'] >= 0.5:
                     diag.update(t=now, state=d.state)

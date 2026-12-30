@@ -997,6 +997,140 @@ class TestV10100P0AuditFixes(unittest.TestCase):
                     with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
                         self.assertTrue(n._seen_streak_ok(['couch'])[0], 'recovery failed after %s' % mode)
 
+    def test_v10120_exterior_halo_rejected_and_interior_preserved(self):
+        """v10.12.0: Exterior ray-leaked free cells outside walls (enclosure<0.50) are rejected."""
+        res = 0.05
+        w, h = 160, 160  # 8m x 8m grid surrounded by unknown (-1)
+        cells = np.full((h, w), -1, dtype=np.int16)
+        # Interior room x in [2.5, 5.5], y in [2.5, 5.5]
+        x0, x1 = int(2.5 / res), int(5.5 / res)
+        y0, y1 = int(2.5 / res), int(5.5 / res)
+        cells[y0:y1, x0:x1] = 0
+        # Exterior ray-leaked halo outside west wall x in [0.5, 2.4]
+        cells[y0:y1, int(0.5 / res):x0] = 0
+        # Walls around interior room
+        cells[y0 - 1:y0 + 1, x0:x1] = 100
+        cells[y1 - 1:y1 + 1, x0:x1] = 100
+        cells[y0:y1, x0 - 1:x0 + 1] = 100
+        cells[y0:y1, x1 - 1:x1 + 1] = 100
+        self.assertFalse(gps._is_exterior_halo_pose(cells, w, h, res, 0.0, 0.0, 4.0, 4.0))
+        self.assertTrue(gps._is_exterior_halo_pose(cells, w, h, res, 0.0, 0.0, 1.5, 4.0))
+        # A scan taken outside the west wall facing east cannot be accepted because exterior halo is filtered
+        scan_ext = _raycast_scan(cells, res, 2.0, 4.0, 0.0)
+        grid = (w, h, res, 0.0, 0.0, cells.ravel().tolist())
+        prop, st, _ = gps.propose_global(grid, scan_ext, (0.0, 0.0, 0.0), mode='geo')
+        if prop is not None:
+            self.assertGreaterEqual(prop['x'], 2.5, 'must never propose exterior halo pose outside x=2.5')
+
+    def test_v10120_low_geo_hypothesis_not_promoted_by_single_semantic_hit(self):
+        """v10.12.0: Weak geometric fit (frac<0.72 / geo<0.58) must NOT be accepted via single semantic match."""
+        g, grid, res = _make_symmetric_twin_grid()
+        # Corrupt 35% of beams so top_frac < 0.72 and top_geo < 0.58
+        scan = _raycast_scan(g, res, 3.9, 2.2, 0.0)
+        bad_ranges = list(scan.ranges)
+        for i in range(0, len(bad_ranges), 3):
+            bad_ranges[i] = 0.40  # spurious short hits
+        scan_bad = NS(
+            header=scan.header, angle_min=scan.angle_min, angle_increment=scan.angle_increment,
+            range_min=scan.range_min, range_max=scan.range_max, ranges=bad_ranges,
+        )
+        lms = gps.extract_semantic_landmarks({
+            'refrigerator': [{'x': 5.6, 'y': 2.2, 'confidence': 0.9, 'obs_count': 20, 'verified': True}]
+        })
+        live = [{'label': 'refrigerator', 'bearing': 0.0, 'confidence': 0.85, 'range': 1.7}]
+        diag = {}
+        prop, st, _ = gps.propose_global(
+            grid, scan_bad, (0.0, 0.0, 0.0), semantic_landmarks=lms,
+            live_observations=live, mode='semantic', diagnostics=diag, visual_frame_valid=True)
+        self.assertIsNone(prop, 'Weak geometric match must not be promoted: diag=%s' % diag)
+        self.assertIn(st, ('ambiguous', 'weak'))
+
+    def test_v10120_amcl_fallback_rejects_weak_local_minimum_after_high_match_global_ambiguity(self):
+        """v10.12.0: If global solver proved >=85% ambiguous peak, AMCL fallback scoring 72% must be rejected."""
+        n = ct.tcp.TcpControlServer()
+        n.reloc_spin_enabled = True
+        n.localization = 'amcl'
+        n.reloc_mode = 'global'
+        n.local_seed_enabled = True
+        n.reloc_max_attempts = 1
+        n.reloc_settle = 0.0
+        n._cancel_goals = lambda: None
+        n._load_nav_origin = lambda: None
+        n._try_local_pose_seed = lambda: False
+        def _fake_global():
+            n._last_global_seed_ambiguous_top_frac = 0.95
+            return False
+        n._try_global_pose_seed = _fake_global
+        n._request_global_localization = lambda: True
+        n._request_nomotion_update = lambda times=1: None
+        n._spin_once = lambda watch_cats=None: None
+        n._wait_cancel = lambda dt: None
+        n._reloc_converged = lambda: True
+        n._pose_fresh = lambda: True
+        n._push_json = lambda d: None
+        # Weak 72% AMCL local minimum (< 95% - 12% = 83%) -> rejected!
+        n._confirm_scan_alignment = lambda: (True, 'endpoint match 72% (130/180, distance <= 0.30m, required 60%)')
+        ok_bad, msg_bad = n._relocalize_spin()
+        self.assertFalse(ok_bad, '72%% AMCL fallback must be rejected after 95%% global peak: %s' % msg_bad)
+        self.assertIn('below global ambiguous peak', msg_bad)
+        # Competitive 90% AMCL convergence (>= 95% - 7% = 88%) -> accepted!
+        n._confirm_scan_alignment = lambda: (True, 'endpoint match 90% (162/180, distance <= 0.30m, required 60%)')
+        ok_good, _ = n._relocalize_spin()
+        self.assertTrue(ok_good)
+
+    def test_v10120_search_unfreezes_when_facing_map_target_and_smooth_outer_entry(self):
+        """v10.12.0: SEARCH pans slowly (vx=0) when already facing map target; smooth outer-band entry does not error."""
+        n = ct.tcp.TcpControlServer()
+        n._health_ok = lambda: True
+        n._pose_fresh = lambda: True
+        n.robot_pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        n._dock_map_target = (1.5, 0.0)  # angle = 0.0 (<= 0.14 rad!)
+        t = [100.0, 0]
+        n._ros_seconds = lambda: t[0]
+        n._cancelled = lambda: t[1] >= 12
+        n._heading_change = lambda cap: 0.0
+        def _wait(dt):
+            t[0] += 0.11
+            t[1] += 1
+        n._wait_cancel = _wait
+        def _parse_lost(*a):
+            n._parsed_observation = {'id': ('s', 1, t[1]), 'capture': t[0] - 0.02, 'det_age': 0.02}
+            return False, None, None, False
+        n._parse_latest_frame = _parse_lost
+        n._paired_target_ranges = lambda *a: (1.50, t[1], 1.50, 0.0, 0.02)
+        with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+            n._visual_servo_dock('couch', ['couch'])
+        wzs = [m.angular.z for m in n.cmd_vel_pub.msgs]
+        vxs = [m.linear.x for m in n.cmd_vel_pub.msgs]
+        self.assertTrue(all(v == 0.0 for v in vxs), 'SEARCH must never emit forward vx')
+        self.assertEqual(wzs[0], 0.0, 'First lost frame must hold wz=0 for delay absorption')
+        self.assertTrue(any(0.05 <= abs(w) <= 0.22 + 1e-6 for w in wzs),
+                        'SEARCH must pan slowly instead of freezing at wz=0 when facing map target: %s' % wzs)
+
+        # Smooth outer-band crossing (laser_d=1.23 > hi=1.20, current_d=1.19 <= hi, diff=0.04 <= 0.10):
+        # must NOT reject as range mismatch, and must NOT dock on that frame.
+        n2 = ct.tcp.TcpControlServer()
+        n2._health_ok = lambda: True
+        n2._pose_fresh = lambda: True
+        n2.robot_pose = {'x': 0.0, 'y': 0.0, 'yaw': 0.0}
+        n2._dock_map_target = (1.20, 0.0)
+        t2 = [200.0, 0]
+        n2._ros_seconds = lambda: t2[0]
+        n2._cancelled = lambda: t2[1] >= 2
+        n2._heading_change = lambda cap: 0.0
+        n2._wait_cancel = lambda dt: (t2.__setitem__(0, t2[0] + 0.15), t2.__setitem__(1, t2[1] + 1))
+        def _parse_seen(*a):
+            n2._parsed_observation = {'id': ('s', 1, t2[1]), 'capture': t2[0] - 0.05, 'det_age': 0.05,
+                                      'det': {'label': 'couch', 'confidence': 0.85, 'bbox': [140, 120, 500, 420]},
+                                      'target_id': 1, 'hysteresis': False}
+            return True, 0.0, 0.56, False
+        n2._parse_latest_frame = _parse_seen
+        n2._paired_target_ranges = lambda *a: (1.23, t2[1], 1.19, 0.0, 0.02)
+        with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t2[0]):
+            ok2, detail2 = n2._visual_servo_dock('couch', ['couch'])
+        self.assertFalse(ok2)
+        self.assertNotIn('采集时与当前激光距离不一致', detail2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

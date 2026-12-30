@@ -534,6 +534,49 @@ def _distinct(a, b, dist_tol=0.50, yaw_tol=0.40):
     return math.hypot(a[0] - b[0], a[1] - b[1]) > dist_tol or abs(ang) > yaw_tol
 
 
+def _is_exterior_halo_pose(cells, w, h, res, ox, oy, x, y, n_rays=36):
+    """Return True iff (x, y) lies outside mapped building walls in an exterior ray-leak halo.
+
+    Requires BOTH <50% total wall enclosure AND a contiguous >=165 deg open arc shooting
+    straight into unknown (<0)/OOB without hitting an occupied wall (>=65). This cleanly
+    eliminates exterior backside-of-wall halos (e.g. 190 deg open half-space) while
+    preserving 100% of interior doorway/window poses (open arc <=130 deg).
+    """
+    gx0 = (float(x) - ox) / res
+    gy0 = (float(y) - oy) / res
+    max_steps = max(w, h)
+    hits = []
+    for k in range(n_rays):
+        rad = (2.0 * math.pi * k) / float(n_rays)
+        ca, sa = math.cos(rad), math.sin(rad)
+        hit_occ = False
+        for step in range(1, max_steps):
+            rx = int(gx0 + step * ca)
+            ry = int(gy0 + step * sa)
+            if not (0 <= rx < w and 0 <= ry < h):
+                break
+            v = cells[ry, rx]
+            if v >= 65:
+                hit_occ = True
+                break
+            if v < 0:
+                break
+        hits.append(hit_occ)
+    enc = sum(1 for h_flag in hits if h_flag) / float(n_rays)
+    if enc >= 0.50:
+        return False
+    best_run = cur = 0
+    for h_flag in (hits + hits):
+        if not h_flag:
+            cur += 1
+            if cur > best_run:
+                best_run = cur
+        else:
+            cur = 0
+    max_open_deg = min(best_run, n_rays) * (360.0 / float(n_rays))
+    return max_open_deg >= 165.0
+
+
 def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(),
                    mode='semantic', cancelled=lambda: False, diagnostics=None,
                    visual_frame_valid=None, use_neg_vis=None, peek_policy='recommended',
@@ -674,6 +717,7 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         return best
 
     refined_raw = []
+    has_unknown_cells = bool(np.any(cells < 0))
     t_mid = np.linspace(-0.21, 0.21, 7)
     a_mid = np.linspace(-math.radians(10.0), math.radians(10.0), 7)
     t_fin = np.linspace(-0.08, 0.08, 5)
@@ -688,8 +732,11 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
         if r2 == 'cancelled':
             return None, 'cancelled', 'cancelled'
         cand = r2 if (r2 is not None and r2[0] >= r1[0]) else r1
-        if CruisePlanner.footprint_clear(free, res, ox, oy, cand[2][0], cand[2][1], cand[2][2]):
-            refined_raw.append(cand)
+        if not CruisePlanner.footprint_clear(free, res, ox, oy, cand[2][0], cand[2][1], cand[2][2]):
+            continue
+        if has_unknown_cells and _is_exterior_halo_pose(cells, w, h, res, ox, oy, cand[2][0], cand[2][1]):
+            continue
+        refined_raw.append(cand)
 
     refined_raw.sort(key=lambda item: item[0], reverse=True)
     hypotheses = []
@@ -809,9 +856,11 @@ def propose_global(grid, scan, laser, semantic_landmarks=(), live_observations=(
     })
     detail = ('global sem-fused: match=%.0f%% geo=%.3f sem=%.3f(%d) fused_gap=%.3f vf=%d (%.0fms)'
               % (top[4] * 100.0, top[1], top[2], top[3], fused_gap, int(frame_valid), elapsed_ms))
-    # Accept via positive semantic match OR verified-frame negative-visibility contrast
+    # Accept via positive semantic match OR verified-frame negative-visibility contrast,
+    # enforcing the same minimum geometric scan quality bar (frac>=0.72, geo>=0.58) as
+    # geo_short_circuit so a single noisy detection cannot promote a poor geometric fit.
     if ((top[3] >= 1 or (neg_vis_allowed and sem_contrast >= 0.12))
-            and top[4] >= 0.64 and top[1] >= 0.48 and fused_gap >= 0.04):
+            and top[4] >= 0.72 and top[1] >= 0.58 and fused_gap >= 0.04):
         return dict(zip(('x', 'y', 'yaw'), top[5])), 'accepted_semantic', detail
     # If semantics did not match any landmark (e.g. non-mapped object) but pure geo was clearly distinct
     if top[3] == 0 and best_frac >= 0.72 and best_geo >= 0.58 and geo_gap >= 0.08:
