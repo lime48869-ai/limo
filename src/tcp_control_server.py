@@ -1899,12 +1899,12 @@ class TcpControlServer(object):
         return False
 
     @staticmethod
-    def _valid_det_item(det_item, fw=None):
-        """Strict item-level validation for /yolo_detections entries (v10.11.1 R1-M1)."""
+    def _valid_det_item(det_item, fw=None, fh=None):
+        """Strict item-level validation for /yolo_detections entries (v10.11.2 R1-M1/M5)."""
         if not isinstance(det_item, dict):
             return False
-        lbl = str(det_item.get('label', det_item.get('class_name', ''))).strip()
-        if not lbl:
+        raw_lbl = det_item['label'] if 'label' in det_item else det_item.get('class_name')
+        if not isinstance(raw_lbl, str) or not raw_lbl.strip():
             return False
         if 'confidence' not in det_item:
             return False
@@ -1926,10 +1926,13 @@ class TcpControlServer(object):
             return False
         if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
             return False
-        if x2 <= x1 or y2 <= y1:
+        if x2 <= x1 or y2 <= y1 or y1 < 0.0 or x1 < 0.0:
             return False
         if fw is not None and math.isfinite(float(fw)) and float(fw) > 1.0:
-            if x1 < 0.0 or x2 > float(fw) + 1e-6 or y1 < 0.0:
+            if x2 > float(fw) + 1e-6:
+                return False
+        if fh is not None and math.isfinite(float(fh)) and float(fh) > 1.0:
+            if y2 > float(fh) + 1e-6:
                 return False
         return True
 
@@ -2063,13 +2066,14 @@ class TcpControlServer(object):
             except Exception:
                 _gps_canon = lambda x: str(x or '').strip().lower()
                 _gps_static_w = {}
+            fh_meta = meta.get('frame_height')
             for det in dets or []:
-                if not self._valid_det_item(det, fw):
+                if not self._valid_det_item(det, fw, fh_meta):
                     return [], False, {
                         'frame_valid': False, 'reason': 'malformed_detections',
                         'capture_stamp': capture, 'frame_id': meta.get('id'),
                     }
-                lbl = str(det.get('label', det.get('class_name', ''))).strip().lower()
+                lbl = (det['label'] if 'label' in det else det['class_name']).strip().lower()
                 conf = float(det['confidence'])
                 canon_lbl = _gps_canon(lbl)
                 if conf < 0.45:
@@ -2645,31 +2649,76 @@ class TcpControlServer(object):
     # ================================================================
     # v10.0 视觉+激光双确认到达 / AprilTag 预留
     # ================================================================
+    def _clear_vision_fault_barrier_locked(self, reason, session=None, generation=None, frame=None):
+        """Clear stale visual votes/binding when a newer or unorderable malformed packet arrives (v10.11.2)."""
+        self._yolo_history = []
+        self._yolo_meta.clear()
+        self._target_binding = None
+        self._data_reason = str(reason)
+        self._vision_fault_source = {
+            'reason': str(reason),
+            'session': session if isinstance(session, str) else None,
+            'generation': generation if type(generation) is int else None,
+            'frame_id': frame if type(frame) is int else None,
+            'received': time.monotonic(),
+        }
+
     def _yolo_detections_cb(self, msg):
         """订阅 detection_server 发布的 /yolo_detections (std_msgs/String JSON)。
         格式：{detections:[{label/class_name, confidence, bbox:[x1,y1,x2,y2]}], frame_width}
         仅缓存最近 N 帧，供到达状态机滑动窗口判断。
-        v10.11.1 (R1-M1/M5): 较新的降质/畸形包(含 detections=null 或推理状态缺失/失败)
-        必须写入失效墓碑帧以立刻截断旧有效帧的连续票与对接前进，绝不静默保留旧帧。
+        v10.11.2 (R1-M1/M5): 较新或不可排序的降质/畸形/非法元数据帧一律截断旧有效票，
+        同时严格忽略确认为迟到/退役会话的旧包，绝不污染新健康帧。
         """
         try:
             data = json.loads(msg.data)
         except Exception:
+            with self._yolo_lock:
+                self._clear_vision_fault_barrier_locked('检测JSON解析失败')
             return
         if not isinstance(data, dict):
-            self._data_reason = '检测格式错误'
+            with self._yolo_lock:
+                self._clear_vision_fault_barrier_locked('检测格式错误')
             return
+        session, generation, frame = (data.get(k) for k in ('publisher_session', 'model_generation', 'frame_id'))
+        has_order = (isinstance(session, str) and bool(session)
+                     and type(generation) is int and type(frame) is int
+                     and generation >= 0 and frame >= 0)
+        cap_raw = None
+        if 'capture_stamp' in data and not isinstance(data.get('capture_stamp'), bool):
+            try:
+                _cv = float(data['capture_stamp'])
+                if math.isfinite(_cv) and _cv > 0.0:
+                    cap_raw = _cv
+            except (ValueError, TypeError):
+                cap_raw = None
+        now = time.monotonic()
+
+        # Pre-check strictly older / retired packets BEFORE tripping fault barriers so
+        # delayed old packets can never poison a newer healthy sequence.
+        with self._yolo_lock:
+            if has_order:
+                if session in self._retired_sessions:
+                    return
+                prev_ord = self._detection_order
+                if prev_ord is not None:
+                    old_gen, old_frame, old_capture = prev_ord
+                    if session == self._detection_session:
+                        if generation < old_gen or (generation == old_gen and frame <= old_frame):
+                            return
+                    elif cap_raw is not None and cap_raw <= old_capture:
+                        return
+
         try:
-            session, generation, frame = (data.get(k) for k in ('publisher_session', 'model_generation', 'frame_id'))
             metadata = all(k in data for k in ('publisher_session', 'model_generation', 'frame_id', 'capture_stamp', 'capture_age_sec'))
             if not metadata and self.require_detection_metadata:
                 raise ValueError('缺检测采集元数据，新旧检测节点不可混用')
-            now = time.monotonic()
             if metadata:
+                if isinstance(data['capture_stamp'], bool) or isinstance(data['capture_age_sec'], bool):
+                    raise ValueError('无效或过期检测元数据')
                 capture, age = float(data['capture_stamp']), float(data['capture_age_sec'])
                 ros_age = self._ros_seconds() - capture
-                if (not isinstance(session, str) or not session or type(generation) is not int
-                        or type(frame) is not int or generation < 0 or frame < 0
+                if (not has_order
                         or not all(math.isfinite(v) for v in (capture, age, ros_age))
                         or capture <= 0 or age < 0 or ros_age < 0 or max(age, ros_age) > 1.5):
                     raise ValueError('无效或过期检测元数据')
@@ -2681,9 +2730,18 @@ class TcpControlServer(object):
             dets_is_list = isinstance(raw_dets, list)
             try:
                 fw = float(data.get('frame_width', 640.0))
-                fw_ok = math.isfinite(fw) and fw > 1.0
+                fw_ok = (not isinstance(data.get('frame_width', 640.0), bool)) and math.isfinite(fw) and fw > 1.0
             except (ValueError, TypeError):
                 fw, fw_ok = 0.0, False
+            if 'frame_height' in data:
+                try:
+                    raw_fh = data.get('frame_height')
+                    fh = float(raw_fh)
+                    fh_ok = (not isinstance(raw_fh, bool)) and math.isfinite(fh) and fh > 1.0
+                except (ValueError, TypeError):
+                    fh, fh_ok = None, False
+            else:
+                fh, fh_ok = None, True
 
             with self._yolo_lock:
                 if metadata:
@@ -2712,15 +2770,16 @@ class TcpControlServer(object):
                 if self._yolo_history and stamp <= self._yolo_history[-1][0]:
                     stamp = self._yolo_history[-1][0] + max(1e-6, abs(stamp) * 2.**-51)
 
-                malformed_dets = (not dets_is_list) or (not fw_ok)
+                malformed_dets = (not dets_is_list) or (not fw_ok) or (not fh_ok)
                 dets_store = raw_dets if dets_is_list else []
-                if dets_is_list and fw_ok:
+                if dets_is_list and fw_ok and fh_ok:
                     for det_item in raw_dets:
-                        if not self._valid_det_item(det_item, fw):
+                        if not self._valid_det_item(det_item, fw, fh):
                             malformed_dets = True
                             break
                 meta_entry = {
                     'id': oid, 'capture': capture, 'age': age, 'received': now,
+                    'frame_height': fh if (fh_ok and fh is not None) else None,
                     'metadata_present': bool(metadata),
                     'degraded': bool(data.get('degraded', False)),
                     'frame_invalid': bool(data.get('frame_invalid', False)) or malformed_dets,
@@ -2735,11 +2794,13 @@ class TcpControlServer(object):
                 while len(self._yolo_history) > self._yolo_history_max:
                     self._yolo_meta.pop(self._yolo_history.pop(0)[0], None)
                 if malformed_dets:
-                    self._data_reason = '检测格式错误' if not dets_is_list else ('无效画面宽度' if not fw_ok else '检测项畸形')
+                    self._data_reason = ('检测格式错误' if not dets_is_list
+                                         else ('无效画面尺寸' if (not fw_ok or not fh_ok) else '检测项畸形'))
                 else:
                     self._data_reason = ''
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
-            self._data_reason = str(exc)
+            with self._yolo_lock:
+                self._clear_vision_fault_barrier_locked(exc, session=session, generation=generation, frame=frame)
 
     @staticmethod
     def _ros_seconds():
@@ -2766,7 +2827,7 @@ class TcpControlServer(object):
             return float('inf')
         return max(meta['age'] + time.monotonic() - meta['received'], ros_age)
 
-    def _valid_detections(self, dets, cats, fw, min_conf=None):
+    def _valid_detections(self, dets, cats, fw, min_conf=None, fh=None):
         threshold = self.target_confidence if min_conf is None else float(min_conf)
         valid = []
         for det in dets:
@@ -2779,6 +2840,8 @@ class TcpControlServer(object):
                 x1, y1, x2, y2 = map(float, bb)
                 if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
                         or not 0 <= x1 < x2 <= fw or not 0 <= y1 < y2):
+                    continue
+                if fh is not None and math.isfinite(float(fh)) and float(fh) > 1.0 and y2 > float(fh) + 1e-6:
                     continue
                 valid.append(det)
             except (ValueError, TypeError, AttributeError):

@@ -897,6 +897,106 @@ class TestV10100P0AuditFixes(unittest.TestCase):
             with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
                 self.assertTrue(n._seen_streak_ok(['couch'])[0], 'recovery failed after %s' % fault_kind)
 
+    def test_v10112_null_label_y_bounds_and_bad_meta_barrier_protect_delayed_old(self):
+        """v10.11.2 P0: block label=None, y-outside/off-image bboxes, newer bad-metadata faults while ignoring delayed_old."""
+        # 1. label=None must be rejected as malformed and NEVER trigger neg-vis
+        g, grid, res = _make_symmetric_twin_grid()
+        lm_map = {'refrigerator': [{'x': 5.6, 'y': 2.2, 'confidence': 0.9, 'obs_count': 30, 'verified': True}]}
+        landmarks = gps.extract_semantic_landmarks(lm_map)
+        scan = _raycast_scan(g, res, 3.9, 2.2, 0.0)
+        n0 = ct.tcp.TcpControlServer()
+        n0._ros_seconds = lambda: 500.0
+        n0._paired_target_ranges = lambda cap, b: (1.70, 0.0, 1.70, 0.0, 0.0)
+        pkt0 = {
+            'publisher_session': 'r3s6', 'model_generation': 1, 'frame_id': 1,
+            'capture_stamp': 499.5, 'capture_age_sec': 0.01,
+            'frame_width': 640, 'frame_height': 480,
+            'coco_loaded': True, 'coco_inference_ok': True,
+            'detections': [{'label': None, 'confidence': 0.90, 'bbox': [260, 120, 380, 360]}],
+        }
+        n0._yolo_detections_cb(NS(data=json.dumps(pkt0)))
+        obs0, vf0, meta0 = n0._collect_live_semantic_bundle(min_capture=499.2, scan_stamp=499.5)
+        d0 = {}
+        prop0, st0, _ = gps.propose_global(
+            grid, scan, (0.0, 0.0, 0.0), semantic_landmarks=landmarks,
+            live_observations=obs0, mode='semantic', diagnostics=d0,
+            visual_frame_valid=vf0, suppressed_neg_labels=meta0.get('suppressed_neg_labels'))
+        self.assertFalse(vf0)
+        self.assertFalse(d0.get('neg_vis_allowed'))
+        self.assertEqual(st0, 'ambiguous')
+        self.assertIsNone(prop0)
+
+        # 2. y_outside, y_off_image, bad_age, future, missing_age cut off old votes; boundary & delayed_old still pass!
+        def _mk(idx, ts, bbox):
+            return {
+                'publisher_session': 'r3s6', 'model_generation': 1, 'frame_id': idx,
+                'capture_stamp': ts, 'capture_age_sec': 0.01,
+                'frame_width': 640, 'frame_height': 480,
+                'coco_loaded': True, 'coco_inference_ok': True,
+                'detections': [{'label': 'couch', 'confidence': 0.91, 'bbox': bbox}],
+            }
+
+        for mode in ('y_outside', 'y_off_image', 'bad_age', 'future', 'missing_age', 'boundary_ok', 'delayed_old'):
+            for dist in (0.90, 1.60):
+                n = ct.tcp.TcpControlServer()
+                t = [100.0, 0]
+                n._ros_seconds = lambda: t[0]
+                n._cancelled = lambda: t[0] >= 101.50
+                n._health_ok = lambda: True
+                n._heading_change = lambda cap: 0.0
+                n._paired_target_ranges = lambda *a: (dist, t[1], dist, 0.01, 0.02)
+
+                def _feed(dt):
+                    t[0] += 0.21
+                    t[1] += 1
+                    bb = [94, 100, 546, 405]
+                    if mode == 'y_outside':
+                        bb = [94, 520, 546, 720]
+                    elif mode == 'y_off_image':
+                        bb = [94, 100, 546, 2000]
+                    elif mode == 'boundary_ok':
+                        bb = [0, 0, 640, 480]
+                    n._yolo_detections_cb(NS(data=json.dumps(_mk(2 * t[1], t[0] - 0.02, bb))))
+                    if mode in ('bad_age', 'future', 'missing_age'):
+                        newer = _mk(2 * t[1] + 1, t[0] - 0.01, [94, 100, 546, 405])
+                        newer.update(degraded=True, coco_inference_ok=False, detections=None)
+                        if mode == 'bad_age':
+                            newer['capture_age_sec'] = -0.01
+                        elif mode == 'future':
+                            newer['capture_stamp'] = t[0] + 0.08
+                        elif mode == 'missing_age':
+                            del newer['capture_age_sec']
+                        n._yolo_detections_cb(NS(data=json.dumps(newer)))
+                    elif mode == 'delayed_old':
+                        old = _mk(2 * t[1] - 1, t[0] - 0.08, [94, 100, 546, 405])
+                        old.update(degraded=True, coco_inference_ok=False, detections=None)
+                        n._yolo_detections_cb(NS(data=json.dumps(old)))
+
+                n._wait_cancel = _feed
+                with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                    _feed(0)
+                    ok, _ = n._visual_servo_dock('couch', ['couch'])
+                    st_ok, _ = n._seen_streak_ok(['couch'])
+                    ho, _, _ = n._handoff_track(['couch'])
+                vx = max([m.linear.x for m in n.cmd_vel_pub.msgs] + [0.0])
+                if mode in ('boundary_ok', 'delayed_old'):
+                    self.assertTrue(st_ok, '%s dist=%.2f must preserve healthy streak' % (mode, dist))
+                    self.assertGreaterEqual(ho, 3, '%s dist=%.2f must preserve handoff' % (mode, dist))
+                    if dist == 0.90:
+                        self.assertTrue(ok, '%s at 0.90m must dock' % mode)
+                else:
+                    self.assertFalse(ok, '%s dist=%.2f must fail dock' % (mode, dist))
+                    self.assertFalse(st_ok, '%s dist=%.2f must fail streak' % (mode, dist))
+                    self.assertEqual(ho, 0, '%s dist=%.2f must block handoff' % (mode, dist))
+                    self.assertEqual(vx, 0.0, '%s dist=%.2f must emit zero vx' % (mode, dist))
+                    # Verify clean recovery after fault barrier
+                    for k in range(3):
+                        t[0] += 0.20
+                        with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                            n._yolo_detections_cb(NS(data=json.dumps(_mk(200 + k, t[0] - 0.01, [94, 100, 546, 405]))))
+                    with mock.patch.object(ct.tcp.time, 'monotonic', side_effect=lambda: t[0]):
+                        self.assertTrue(n._seen_streak_ok(['couch'])[0], 'recovery failed after %s' % mode)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
