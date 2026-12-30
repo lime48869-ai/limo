@@ -523,7 +523,12 @@ class CmdVelSafetyGate(object):
                     str(self.swept_retreat.last))
             automatic = source in ('nav', 'explore', 'recovery')
             already_locked = self.contact_guard.block_pose is not None
-            contact = self.contact_guard.check(out.linear.x if automatic else 0., odom,
+            # v10.14.0 (M7 / live ROS verification): Do NOT feed gate-blocked forward commands
+            # into contact_guard.check while _forward_lock_needs_permit is active, or holding
+            # forward on the same permit epoch would falsely re-latch forward_response_low!
+            permit_blocked_fwd = bool(automatic and out.linear.x > 0. and self._forward_lock_needs_permit)
+            contact = self.contact_guard.check(
+                (out.linear.x if (automatic and not permit_blocked_fwd) else 0.), odom,
                 (self.health or {}).get('near_forward_x'), now, (self.health or {}).get('scan_stamp'),
                 odom_stamp=self._odom_stamp)
             if not already_locked and contact == 'forward_response_low':
@@ -536,7 +541,7 @@ class CmdVelSafetyGate(object):
                               source, expected, measured)
             # v10.14.0 (M7 / R3-M1): Turning away clears contact_guard.block_pose for bounded
             # escape, but automatic forward motion still requires a strictly newer resume permit!
-            if automatic and out.linear.x > 0. and self._forward_lock_needs_permit and not contact:
+            if permit_blocked_fwd and not contact:
                 contact = 'permit_required_after_forward_lock'
             if automatic and out.linear.x > 0 and self.bumper_topic:
                 bumper = self.bumper_sample

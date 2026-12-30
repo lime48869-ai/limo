@@ -517,14 +517,17 @@ class Round6GPTCounterexampleTests(unittest.TestCase):
                 if g.contact_guard.block_pose is None:
                     break
             self.assertIsNone(g.contact_guard.block_pose)
-            # Same permit forward MUST stay blocked!
-            gt.Clock.now += 0.05
-            g._trail_cb(gt.wheel_pose(0.8, 0.8, yaw, gt.Clock.now))
-            gt.health(g, healthy=True, front_min=2.0, scan_stamp=gt.Clock.now)
-            g._cb(gt.tw(0.12, 0.0), {'source': 'nav'})
-            g._tick_checked(None)
-            self.assertEqual(g.pub.msgs[-1].linear.x, 0.0)
-            # Fresh resume permit + new command unlocks forward!
+            # Same permit forward MUST stay blocked even under sustained 1.5s requests,
+            # and MUST NOT falsely re-latch contact_guard.block_pose!
+            for _ in range(30):
+                gt.Clock.now += 0.05
+                g._trail_cb(gt.wheel_pose(0.8, 0.8, yaw, gt.Clock.now))
+                gt.health(g, healthy=True, front_min=2.0, scan_stamp=gt.Clock.now)
+                g._cb(gt.tw(0.12, 0.0), {'source': 'nav'})
+                g._tick_checked(None)
+                self.assertEqual(g.pub.msgs[-1].linear.x, 0.0)
+            self.assertIsNone(g.contact_guard.block_pose)
+            # Fresh resume permit + new command immediately unlocks forward!
             gt.permit(g, 'resume', 2)
             gt.Clock.now += 0.05
             g._trail_cb(gt.wheel_pose(0.8, 0.8, yaw, gt.Clock.now))
